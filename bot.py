@@ -8368,7 +8368,7 @@ def show_admin_panel(chat_id, message_id=None):
     if not is_admin(chat_id):
         return
     data = load_data()
-    watermark = data.get("watermark", "SEAGOLDCREATOR"
+    watermark = data.get("watermark", "SEAGOLDCREATOR")
     panels_count = len(get_all_sms_panels())
     admins_count = len(get_all_admins())
     text = (f"┌─────────────────────┐\n"
