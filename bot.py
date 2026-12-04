@@ -27,8 +27,9 @@ import requests
 import hashlib
 import uuid
 import copy
+import shutil
 import html as html_mod
-from datetime import datetime, timedelta
+from datetime import datetime
 from collections import defaultdict
 
 import telebot
@@ -48,10 +49,25 @@ try:
 except ImportError:
     BS4_AVAILABLE = False
 
+# Panel-format helpers for the admin "Add Panel" wizard: auto-captcha login,
+# no-captcha login, REST API (auto-detects augestel_iprn / crapi /
+# query_token / bearer_json) and live WebSocket panels. Kept in a standalone
+# module so the builders are reusable and self-test (python3 all_formats.py).
+from all_formats import (
+    api_auth_headers,
+    api_request_params,
+    build_api_panel_config,
+    build_login_panel_config,
+    build_socket_panel_config,
+    detect_api_style,
+    resolve_signin_url,
+    wizard_start,
+)
+
 # =========================== CONFIGURATION ===========================
 # Bot token stored base64-encoded to avoid a plain-text token in source.
 # Decodes to the bot token; env var BOT_TOKEN overrides it.
-_BOT_TOKEN_ENC = "ODg4NDAyMDUyMDpBQUhmZWx4Y284NmhOZ21ZQnZrbzhVczYtYnExVWFPc1RKTQ=="
+_BOT_TOKEN_ENC = "OTG2MDE5MDUxOToQQUVLWDl0Z2VudEVUb1l2VW1IaU1DLXJsUzBLQkFCNHJUQ=="
 BOT_TOKEN = os.getenv("BOT_TOKEN") or base64.b64decode(_BOT_TOKEN_ENC).decode("utf-8")
 
 # Temp email services - free, no API key required.
@@ -61,13 +77,10 @@ MAILTM_BASE = "https://api.mail.tm"
 TEMPMAILIO_BASE = "https://api.internal.temp-mail.io/api/v3"
 TEMP_EMAIL_POLL_SECONDS = 2  # fast polling
 TEMP_EMAIL_FULL_BODY = True  # deliver the complete email body, no OTP extraction
-# Support comma-separated ADMIN_ID env values (first one is the primary owner)
-_admin_env = os.getenv("ADMIN_ID", "8921746989,7696816703")
-_admin_list = [int(x) for x in re.findall(r"\d{5,}", str(_admin_env))]
-ADMIN_ID = _admin_list[0] if _admin_list else 0
-EXTRA_ADMINS = _admin_list[1:]
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8921746989,7696816703"))
+EXTRA_ADMINS = []
 
-WSS_URL = "wss://ivasms.qzz.io:2087/livesms?token=eyJpdiI6InlUVmNva1RlSU8vMWZaVm1zTE9PSIsInZhbHVlIjoicDZMSXNxWmJGZC81bzVR3N0hLTXpiU0xXdDUrZXBmNjd0S295ZGZ4ay9qcktSQ1p4cDFZVlJTYlQ4dFFBcUo1TzZaMHdEUXZxVy8xTXFKQng4ekoyU0FzL2VkRkhDRkQ2Wkdxc0s2TmpoSi9acGlydi9sN0FhMVJISHQ3TUJOSXNFamNndTlrVWRMeFpLTU83VkZROEtLUGtQbld0aU5JcGRLQ2lPL3dHdzk1ZXlXc3pYMy84VkduU3Z1dmllSlBDQ3RKVElEc215QTBvRVkyVkVHclQ0Z3ExOFVWNFpkb3lMdWpHeDhWTG1yWllUbEgwemtQYTNyL2ROQmZuRlp3M1VDbjc3RWdNK1JKRU5abGRHNFR0d1VWZE13K2tOdjVxSEE0clpWbUxPZDFvaXdJUjhtS3AvTllKY2dDNCs3b0N6QWptck9zN3Z0MDFqaUh0bVFZOUNMdTNITEVKWnMwdHJ3aHc5V29HL2s5OGZqN3NINmg1VEpyTHQwdXllV1NXR2hDZzVKSXpIblJUcUFZVlZ0NDhTNm1aeEhscXlyVVZDRVNlRFQvUngxQmNTL0FiZCtUOVB4SllwVRjBtUDZLZDBKblh6WERjVWFXdk91Vk1aNVJwcGVFTGhxN3QrWmF5VVNRSTZWUG1PTXowNEptTmk1bE16TGZtRWZPZGN6aGUxSk5MWUtsSzJnPT0iLCJtYWMiOiI5YzdiYTE3M2E3OTViMDlmMmU4Yjc1N2FlZmMwNmUzOWU5NDE1ZDIyMWY0Yzk4ZjgzNGU4MDU3Yjg2YzMxZjY3IiwidGFnIjoiIn0%3D&user=81d19839bdd2141f706d3cf6ee686ef"
+WSS_URL = "wss://ivasms.qzz.io:2087/livesms?token=eyJpdiI6InlUVmNva1RlSU8WZaVm1zTTB1QUE9PSIsInZhbHVlIjoicDZMSXNxWmJGZC81Qy9BbzhBUVR3N0hLTXpiU0xXdDUrZXBmNjd0MmZsS295ZGZ4ay9qcktSQ1p4cDFZVlJTYlQ4dFFBcUo1TzZaMHdEUXZxVy8xTXFKQng4ekoyU0FzL2VkRkhDRkQ2Wkdxc0s2TmpoSi9acGlydi9sN0FhMVJISHQ3TUJOSXNFamNndTlrVWRMeFpLTU83VkZROEtLUGtQbld0aU5JcGRLQ2lPL3dHdzk1ZXlXc3pYMy84VkduU3Z1dmllSlBDQ3RKVElEc215QTBvRVkyVkVHclQ0Z3ExOFVWNFpkb3lMdWpHeDhWTG1yWllUbEgwemtQYTNyL2ROQmZuRlp3M1VDbjc3RWdNK1JKRU5abGRHNFR0d1VWZE13K2tOdjVxSEE0clpWbUxPZDFvaXdJUjhtS3AvTllKY2dDNCs3b0N6QWptck9zN3Z0MDFqaUh0bVFZOUNMdTNITEVKWnMwdHJ3aHc5V29HL2s5OGZqN3NINmg1VEpyTHQwdXllV1NXR2hDZzVKSXpIblJUcUFZVlZ0NDhTNm1aeEhscXlyVVZDRVNlRFQvUngxQmNTL0FiZCtUOVB4SllwVmc4RjBtUDZLZDBKblh6WERjVWFXdk91Vk1aNVJwcGVFTGhxN3QrWmF5VVNRSTZWUG1PTXowNEptTmk1bE16TGZtRWZPZGN6aGUxSk5MWUtsSzJnPT0iLCJtYWMiOiI5YzdiYTE3M2E3OTViMDlmMmU4Yjc1N2FlZmMwNmUzOWU5NDE1ZDIyMWY0Yzk4ZjgzNGU4MDU3Yjg2YzMxZjY3IiwidGFnIjoiIn0%3D&user=81d1d9839bdd2141f706d3cf6ee686ef"
 WSS_HEADERS = {
     "Origin": "https://ivasms.com",
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -81,9 +94,9 @@ ALLOWED_SERVICES = {
     "youtube", "github", "pinterest", "paypal", "booking", "tala", "olx",
     "stcpay", "unknown"
 }
-REFERRAL_REWARD = 0.01
+REFERRAL_REWARD = 0.10
 REFERRAL_OTP_THRESHOLD = 3  # referrer earns when an invited user receives this many OTPs
-MIN_WITHDRAWAL = 0.3
+MIN_WITHDRAWAL = 1.0
 MAX_WITHDRAWAL = 5.0
 
 def get_min_withdrawal():
@@ -169,26 +182,255 @@ EMOJI_FILE = next((p for p in _EMOJI_CANDIDATES if os.path.isfile(p)), _EMOJI_CA
 PREMIUM_EMOJI_IDS = {
     "whatsapp": "5233354831984353090",
     "togo": "5294097669688415562",
+    # The EARTH id from emoji.txt belongs to a set the client does not render
+    # on inline buttons, so the CC button showed a plain earth glyph instead
+    # of a premium one. Use the MovingIcons id that premiumize() already gives
+    # every raw earth glyph in message bodies, so the button matches the rest
+    # of the bot.
+    "earth": "5780471598922337683",
     # Add more if needed
 }
 
-def load_premium_emojis(path=EMOJI_FILE):
+def load_premium_emojis(path=None):
+    """Load premium emoji ids from emoji.txt.
+
+    Without an explicit path every candidate file is merged: the persistent
+    copy is read first and the repo copy last, so a repo emoji.txt update
+    always wins over an older persisted copy.
+    """
     icons, flags = {}, {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            content = f.read()
-    except Exception:
-        return icons, flags
-    for key, val in re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"(\d{15,})"', content):
-        if re.fullmatch(r"[A-Z]{2}(?:_2)?", key):
-            flags[key.split('_')[0]] = val
-        else:
+    if path is not None:
+        paths = [path]
+    else:
+        paths = [p for p in dict.fromkeys(_EMOJI_CANDIDATES) if os.path.isfile(p)]
+    for p in paths:
+        try:
+            with open(p, encoding="utf-8") as f:
+                content = f.read()
+        except Exception:
+            continue
+        for m in re.finditer(r'(?:"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))\s*:\s*"(\d{15,})"', content):
+            key = m.group(1) or m.group(2)
+            val = m.group(3)
+            if re.fullmatch(r"[A-Z]{2}(?:_2)?", key):
+                flags[key.split('_')[0]] = val
+            else:
+                icons[key.lower()] = val
+        for val, key in re.findall(r'(\d{15,})\s+-\s+([A-Za-z0-9_]+)', content):
             icons[key.lower()] = val
-    for val, key in re.findall(r'(\d{15,})\s+-\s+([A-Za-z0-9_]+)', content):
-        icons[key.lower()] = val
     return icons, flags
 
-PREMIUM_ICONS, PREMIUM_FLAGS = load_premium_emojis()
+# The OTP group post format (text + inline keyboard) is built by the shared
+# dep-free module so every sender — bot.py's three forwarders and
+# temp_numbers_panel.py — posts exactly the same layout with the same ids.
+from premium_emoji import (build_otp_group_message, APP_GLYPHS,
+                           APP_ICON_ALIASES, ENVELOPE_APPS,
+                           kb_without_copy as _kb_without_copy)
+
+PREMIUM_ICONS, _flags_loaded = load_premium_emojis()
+
+# Built-in country premium flags (ISO-2 → Telegram custom emoji id)
+_DEFAULT_PREMIUM_FLAGS = {
+    "AD": "5294215205763434181",
+    "AE": "5294314831824835370",
+    "AF": "5291937511591925566",
+    "AG": "5294005972136647964",
+    "AI": "5292186323342350940",
+    "AL": "5294202819077756005",
+    "AM": "5291978717508164018",
+    "AO": "5294516785482062829",
+    "AR": "5292208210495689627",
+    "AS": "5291994273879709721",
+    "AT": "5291975174160145850",
+    "AU": "5294444247779399477",
+    "AW": "5294007002928798927",
+    "AX": "5294077418917616055",
+    "AZ": "5294323533428579078",
+    "BB": "5294526187165471742",
+    "BD": "5291824687096027834",
+    "BE": "5291774466043435275",
+    "BF": "5294153164960848949",
+    "BG": "5294308947719640437",
+    "BH": "5294108398516720753",
+    "BI": "5294051631933967760",
+    "BJ": "5293984969746566866",
+    "BN": "5292098293692650297",
+    "BO": "5294201479047957700",
+    "BR": "5291892229751723900",
+    "BS": "5294031587321600012",
+    "BT": "5294121983498277263",
+    "BW": "5294026179957772585",
+    "BY": "5294134426018536120",
+    "BZ": "5294171848068584842",
+    "CA": "5292290347450259214",
+    "CF": "5294210571493724819",
+    "CG": "5294035229453865597",
+    "CH": "5291791748991835084",
+    "CI": "5293991322003200135",
+    "CK": "5292098684534675100",
+    "CL": "5294231037012888049",
+    "CM": "5291997306126626950",
+    "CN": "5294068833277990704",
+    "CO": "5294010206974397371",
+    "CR": "5292063805105263554",
+    "CU": "5291963947115631526",
+    "CV": "5292203503211535593",
+    "CY": "5294062721539526918",
+    "CZ": "5294242852467923382",
+    "DE": "5292013274815028523",
+    "DJ": "5294127214768468283",
+    "DK": "5294531860817268837",
+    "DM": "5294485513825178032",
+    "DO": "5294522197140857947",
+    "DZ": "5294048127240655242",
+    "EC": "5292083733753517221",
+    "EE": "5291951143818123103",
+    "EG": "5293992082212409502",
+    "ER": "5291922054004625949",
+    "ES": "5294513087515216901",
+    "ET": "5292245976143124155",
+    "EU": "5291992809295861098",
+    "FI": "5294049961191690629",
+    "FM": "5291838156113470124",
+    "FR": "5291817660529533837",
+    "GA": "5294321325815389139",
+    "GB": "5293993521026453119",
+    "GE": "5294349389131697267",
+    "GH": "5294347396266873249",
+    "GI": "5292055799286224027",
+    "GL": "5292014752283774878",
+    "GM": "5294399820637688352",
+    "GN": "5291892096607739008",
+    "GQ": "5292170045416297012",
+    "GR": "5291948395039054764",
+    "GT": "5294336633078831209",
+    "GW": "5294409819321550432",
+    "GY": "5292062692708736193",
+    "HK": "5292166459118606932",
+    "HN": "5291901034434682297",
+    "HR": "5291999676948569127",
+    "HT": "5292045130587462814",
+    "HU": "5294229581018975260",
+    "IE": "5294471971793293647",
+    "IL": "5294069056616289553",
+    "IM": "5294318478252070646",
+    "IN": "5291933173674957761",
+    "IQ": "5294325010897327367",
+    "IR": "5294220170745630736",
+    "IS": "5294354358408859664",
+    "IT": "5291826830284709120",
+    "JE": "5291950280529697493",
+    "JM": "5294505107465982830",
+    "JO": "5291988613112814801",
+    "JP": "5291799063321139445",
+    "KE": "5292111852904416801",
+    "KG": "5292091954320922577",
+    "KH": "5294225191562400452",
+    "KI": "5294538934628405146",
+    "KM": "5294351381996521508",
+    "KP": "5294193812531333564",
+    "KR": "5294408281723262763",
+    "KW": "5292066437920218075",
+    "KZ": "5294227175837290463",
+    "LA": "5291981530711746037",
+    "LB": "5294193108156699621",
+    "LI": "5292048742654957785",
+    "LK": "5292102670264328257",
+    "LR": "5291793810576137439",
+    "LS": "5292040693886247604",
+    "LT": "5294343084119708700",
+    "LU": "5294423709245787718",
+    "LV": "5292236016113966127",
+    "LY": "5291858711826946840",
+    "MA": "5292108962391414885",
+    "MC": "5294378161117614233",
+    "MD": "5294158486425325375",
+    "MG": "5291991568050312348",
+    "MH": "5294180730060954484",
+    "MK": "5294023611567332075",
+    "ML": "5292086972158858331",
+    "MM": "5294254478944393569",
+    "MN": "5294316532631883496",
+    "MR": "5294429743674840973",
+    "MT": "5294532213004588353",
+    "MU": "5294127824653797277",
+    "MV": "5292004203844097218",
+    "MW": "5294241881805312589",
+    "MX": "5294535073452809778",
+    "MY": "5291858351049696702",
+    "MZ": "5294086708931874940",
+    "NA": "5292021761670404922",
+    "NE": "5291809418487290691",
+    "NG": "5294456308047563965",
+    "NI": "5294240825243358100",
+    "NL": "5291917797692042265",
+    "NO": "5291761718580502030",
+    "NP": "5294458756178924088",
+    "NR": "5294463274484521342",
+    "NU": "5294471336138134209",
+    "NZ": "5294189019347833274",
+    "OM": "5291813666209946812",
+    "PA": "5291959935616178405",
+    "PE": "5292099427564018941",
+    "PG": "5291917995260533077",
+    "PH": "5291798075478661634",
+    "PK": "5291825606219029010",
+    "PL": "5292190970496963836",
+    "PR": "5292121516580820347",
+    "PS": "5294289826525238172",
+    "PT": "5294436555492973610",
+    "PY": "5294525611639852679",
+    "QA": "5292166360334357676",
+    "RO": "5294107724206856227",
+    "RS": "5294458584380230360",
+    "RU": "5294335323113807278",
+    "RW": "5294191265615729158",
+    "SA": "5294163983983463099",
+    "SB": "5294283890880433237",
+    "SC": "5291891186074672309",
+    "SD": "5294177148058228060",
+    "SE": "5291737091238026321",
+    "SG": "5294451304410663668",
+    "SI": "5294279359689938006",
+    "SK": "5294538440707166931",
+    "SL": "5294494314213167952",
+    "SM": "5292147350809106831",
+    "SN": "5292087023698466689",
+    "SO": "5294058817414255960",
+    "SR": "5294396668131692138",
+    "ST": "5292183188016222701",
+    "SV": "5294337307388695687",
+    "SY": "5294013428199869487",
+    "SZ": "5294312482477724867",
+    "TC": "5294320866253884749",
+    "TD": "5291780728105753403",
+    "TG": "5294097669688415562",
+    "TH": "5293994384314882755",
+    "TJ": "5294120269806328883",
+    "TM": "5294098958178603764",
+    "TN": "5294484680601521871",
+    "TO": "5294283689016973348",
+    "TR": "5293993400767367408",
+    "TT": "5294362935458548705",
+    "TW": "5294095745543069603",
+    "TZ": "5292146096678658977",
+    "UA": "5294263837678131580",
+    "UG": "5294192317882716626",
+    "US": "5294244076533600593",
+    "UY": "5291928449210932974",
+    "UZ": "5294217645304864345",
+    "VE": "5294476442854247878",
+    "VI": "5294228039125718124",
+    "VN": "5294235963340379688",
+    "VU": "5294448585696368047",
+    "YE": "5294058972033076492",
+    "ZA": "5294325281480266304",
+    "ZM": "5294100109229838880",
+    "ZW": "5294422158762592930"
+}
+PREMIUM_FLAGS = dict(_DEFAULT_PREMIUM_FLAGS)
+# File-loaded emoji.txt flags win over the built-in defaults.
+PREMIUM_FLAGS.update(_flags_loaded or {})
 # Toggle for premium emoji – set to False if Telegram keeps rejecting custom emoji
 PREMIUM_EMOJI_OK = os.getenv("PREMIUM_EMOJI", "1") == "1"
 
@@ -224,6 +466,262 @@ UNICODE_FALLBACKS = {
     "archive": "\U0001F4C2", "hourglass": "\u23F3",
 }
 
+# =========================== PREMIUM EMOJI MAPS ===========================
+# These live in source (not only in the gitignored emoji.txt) so the IDs ship
+# with the repository and survive a fresh deploy.
+#
+# PREMIUM_NAMED maps a semantic icon name used by pe()/ibtn() to a
+# <tg-emoji> id and its plain-unicode fallback.
+PREMIUM_NAMED = {
+    "ok":     ("✅", "5352694861990501856"),
+    "no":     ("❌", "6267000941547885720"),
+    "warn":   ("⚠️", "5336944168944047463"),
+    "admin":  ("\U0001F4CA", "5353032893096567467"),
+    "user":   ("\U0001F464", "5352861489541714456"),
+    "file":   ("\U0001F4C1", "5352721946054268944"),
+    "rocket": ("\U0001F680", "5352597830089347330"),
+    "graph":  ("\U0001F4CA", "5352877703043258544"),
+    "money":  ("\U0001F4B8", "5348469219761626211"),
+    "gift":   ("\U0001F381", "5420396762189831222"),
+    "msg":    ("\U0001F4AC", "5337302974806922068"),
+    "gear":   ("⚙️", "5420155432272438703"),
+    "link":   ("\U0001F517", "5420517437885943844"),
+    "trash":  ("\U0001F5D1", "5422557736330106570"),
+    "upload": ("\U0001F4E4", "5353001161878182134"),
+    "world":  ("\U0001F310", "5336972142066047577"),
+    "lock":   ("\U0001F510", "5353022963132174959"),
+    "phone":  ("\U0001F4F1", "4969841369850840381"),
+    "num":    ("\U0001F522", "5352862640592949843"),
+    "pin":    ("\U0001F4CD", "5352922460897452503"),
+    "star":   ("✨", "5352552689983067014"),
+    "hi":     ("\U0001F44B", "5353027129250453493"),
+}
+
+# Every plain unicode emoji that should be upgraded to its premium twin in
+# outbound message bodies.
+GLOBAL_BODY_EMOJIS = {
+    "➖": "5870818207383686839", "🚫": "5334807341109908955", "😒": "5334763399299506604",
+    "🖥": "5334880948259427772", "🌐": "5334590977837403844", "🌟": "5337102391244263212",
+    "🕓": "5336983442125001376", "⌛": "4958503072801228000", "💬": "5337302974806922068",
+    "🔐": "5337255927735163754", "🍏": "5337132498965010628", "❔": "5336850036145823599",
+    "⚠️": "5336944168944047463", "🔥": "5337267511261960341", "💸": "5348469219761626211",
+    "🥚": "5348390922507817684", "👨‍⚖": "5334763399299506604", "🐁": "5348494358205207761",
+    "🧻": "5348486915026884464", "⚗": "5346311574221000149", "🛴": "5348075478634766440",
+    "📊": "5353032893096567467", "🔢": "5352862640592949843", "👤": "5352861489541714456",
+    "📁": "5352721946054268944", "🚀": "5352597830089347330", "💎": "5352838545826420397",
+    "📍": "5352922460897452503", "👋": "5353027129250453493", "✅": "5352694861990501856",
+    "1️⃣": "5352651766288652742", "2️⃣": "5355186458418257716", "3️⃣": "5352867219028091093",
+    "4️⃣": "5352566657216714037", "5️⃣": "5353086880835474989", "6️⃣": "5354859211975071385",
+    "7️⃣": "5352859127309707652", "8️⃣": "5352957533600389988", "9️⃣": "5353060913463204207",
+    "🔤": "5352727417842606016", "📣": "5352980533150259581", "📤": "5353001161878182134",
+    "✨": "5352552689983067014", "🔹": "5352638632278660622", "🎙": "5355102594886833928",
+    "💴": "5352985330628730418", "📅": "5352585194295564660", "📴": "5352974971167611327",
+    "✏️": "5395444784611480792", "📱": "5337132498965010628", "🔗": "5420517437885943844",
+    "❌": "5420130255174145507", "⚙️": "5420155432272438703", "🫂": "5420145051336485498",
+    "➕": "5420323438508155202", "🗑": "5422557736330106570", "🎁": "5420396762189831222",
+    "➤": "5420618897898381296", "🏢": "5420156334215565595", "💳": "5190899075968441286",
+    "📝": "5192739271886282680", "🛡": "5190447043545438788", "🤝": "5192805934073685937",
+    "💰": "5190576863226933563", "👀": "5190645917711114179", "🕹": "5193100774988617665",
+    "🟢": "5192812028632274956", "🧪": "5190781475468915802", "🎨": "5190751148704833975",
+    "📂": "5257969839313526622", "🌍": "5780471598922337683", "📌": "5318986077455795572",
+    "📢": "5789428375261023681", "🆔": "5352862640592949843", "📈": "5352877703043258544",
+    "🔔": "5352980533150259581", "🏦": "5348469219761626211", "🧾": "5192739271886282680",
+    "👨‍⚖️": "5334763399299506604"
+}
+
+# Remaining glyphs the bot writes as literal text, paired with the ids that
+# already exist in emoji.txt (name in the comment). Lowest priority: these
+# never override an operator-supplied id above. Several mail glyphs share one
+# envelope id, and each still renders inside its own <tg-emoji> tag.
+EXTRA_BODY_EMOJIS = {
+    "\U0001F4CB": "5877597667231534929",   # list
+    "\U0001F4E8": "5967280668885913944",   # envelope
+    "\U0001F4E9": "5967280668885913944",   # envelope
+    "\U0001F4E7": "5967280668885913944",   # envelope
+    "\U0001F4EA": "5967280668885913944",   # envelope
+    "\U0001F4ED": "5967280668885913944",   # envelope
+    "\U0001F4DE": "5411604122321302582",   # telefon
+    "\U0001F511": "6005570495603282482",   # key
+    "\U0001F4E5": "5386367538735104399",   # download
+    "\U0001F916": "5931415565955503486",   # bot_ai
+    "\U0001F6A8": "5460755126761312667",   # red_flag
+    "\U0001F534": "5411225014148014586",   # record
+    "\U0001F50D": "5874960879434338403",   # search
+    "\U0001F504": "5375338737028841420",   # refresh
+    "\U0001F4F8": "5843506780931363129",   # image
+    "\U0001F3B5": "5891249688933305846",   # music
+    "\U0001F6E0\ufe0f": "5988023995125993550",  # wrench
+    "\U0001F512": "5296369303661067030",   # lock
+    "\U0001F4F0": "5456140674028019486",   # breaking
+    "\U0001F4E1": "5447410659077661506",   # internet
+    "\U0001F4DB": "5879770735999717115",   # profile
+    "\U0001F4C9": "5447183459602669338",   # chart_down
+    "\U0001F4BE": "5877485980901971030",   # data
+    "\U0001F4B6": "5409048419211682843",   # dollar
+    "\U0001F4AD": "5443038326535759644",   # chat
+    "\U0001F4A5": "5276032951342088188",   # explosion
+    "\U0001F465": "5942877472163892475",   # people
+    "\U0001F195": "5382357040008021292",   # new_badge
+    "❗": "5274099962655816924",        # exclamation
+    "❓": "5436113877181941026",        # question
+    "✍\ufe0f": "5395444784611480792",  # pencil
+    "\U0001F4E6": "5967456680940671207",   # archive
+    "\u2139\ufe0f": "5323442290708985472",   # info
+    "⬅\ufe0f": "5875082500023258804",   # back
+    "➡\ufe0f": "5875506366050734240",   # strelka_right
+    "✈\ufe0f": "5330237710655306682",   # telegram
+    # The shield is already mapped above under its bare form; this VS16 form
+    # must match whole so the trailing variation selector is not left outside
+    # the tag. Same id on purpose.
+    "\U0001F6E1\ufe0f": "5190447043545438788",  # c_shield
+}
+
+# Icon names used by ibtn()/rbtn()/pe() that no emoji.txt entry covers, mapped
+# to the id of the same picture already used in the body map above.
+ICON_ALIASES = {
+    "mail": "5967280668885913944",        # envelope  (📧)
+    "clipboard": "5877597667231534929",   # list
+    "bot": "5931415565955503486",         # bot_ai   (🤖)
+    "call": "5411604122321302582",        # telefon  (📞)
+    "flag": "5460755126761312667",        # red_flag (🚨)
+    "flag_green": "5192812028632274956",  # 🟢
+    "clock_alarm": "5879785854284599288",  # info_bw, used as ⏰ elsewhere
+}
+
+# Character -> premium id, used to upgrade plain emoji in message bodies.
+# Named entries are added first so they win over GLOBAL_BODY_EMOJIS for the
+# same character, and the first-named entry wins when two names share one.
+PREMIUM_BODY_IDS = {}
+for _n, (_c, _i) in PREMIUM_NAMED.items():
+    if _c not in PREMIUM_BODY_IDS:
+        PREMIUM_BODY_IDS[_c] = _i
+UNICODE_FALLBACKS.setdefault("mail", "\U0001F4E7")
+UNICODE_FALLBACKS.setdefault("clipboard", "\U0001F4CB")
+UNICODE_FALLBACKS.setdefault("bot", "\U0001F916")
+UNICODE_FALLBACKS.setdefault("call", "\U0001F4DE")
+UNICODE_FALLBACKS.setdefault("flag", "\U0001F6A8")
+UNICODE_FALLBACKS.setdefault("flag_green", "\U0001F7E2")
+UNICODE_FALLBACKS.setdefault("clock_alarm", "⏰")
+for _c, _i in GLOBAL_BODY_EMOJIS.items():
+    if _c not in PREMIUM_BODY_IDS:
+        PREMIUM_BODY_IDS[_c] = _i
+for _c, _i in EXTRA_BODY_EMOJIS.items():
+    if _c not in PREMIUM_BODY_IDS:
+        PREMIUM_BODY_IDS[_c] = _i
+# Country flags from emoji.txt ("NG": "id" entries) become body glyphs too, so
+# a flag written anywhere in a message is upgraded, not just flag_icon_id().
+for _iso, _fid in PREMIUM_FLAGS.items():
+    if isinstance(_iso, str) and len(_iso) == 2 and _iso.isalpha():
+        _glyph = "".join(chr(0x1F1E6 + ord(c.upper()) - ord("A")) for c in _iso)
+        if _glyph not in PREMIUM_BODY_IDS:
+            PREMIUM_BODY_IDS[_glyph] = _fid
+
+# Named ids must also be reachable by name through premium_icon()/pe().
+PREMIUM_EMOJI_IDS.update({n: i for n, (_c, i) in PREMIUM_NAMED.items()})
+PREMIUM_EMOJI_IDS.update(ICON_ALIASES)
+# Keep the degraded (non-premium) glyph in step with the premium one, so a
+# client without custom-emoji support still sees the intended symbol.
+for _n, (_c, _i) in PREMIUM_NAMED.items():
+    UNICODE_FALLBACKS.setdefault(_n, _c)
+    UNICODE_FALLBACKS[_n] = _c
+
+# Longest sequences first so multi-codepoint emoji (⚠️, ✏️, 👨‍⚖️) match whole.
+_BODY_EMOJI_RE = None
+if PREMIUM_BODY_IDS:
+    _alts = sorted(PREMIUM_BODY_IDS, key=len, reverse=True)
+    _BODY_EMOJI_RE = re.compile(
+        "(" + "|".join(re.escape(c) for c in _alts) + ")"
+    )
+
+_LOGGED = set()
+if _BODY_EMOJI_RE is not None:
+    for _n, (_c, _i) in PREMIUM_NAMED.items():
+        _g = GLOBAL_BODY_EMOJIS.get(_c)
+        if _g and _g != _i:
+            _LOGGED.add(f"premium emoji '{_n}' ({_c}): named={_i} overrides global={_g}")
+if _LOGGED:
+    logger.info("Premium emoji id resolutions: %s", " | ".join(sorted(_LOGGED)))
+
+_TG_EMOJI_ANY = re.compile(r'<tg-emoji emoji-id="\d+">.*?</tg-emoji>', re.S)
+_STASH_OPEN = "\ue000"
+_STASH_CLOSE = "\ue001"
+_HTML_MODES = {"HTML", "HTML_4", "html", "html4"}
+
+
+def premiumize(text, force=False):
+    """Upgrade plain unicode emoji in *text* to their premium <tg-emoji>.
+
+    Idempotent: text already inside a <tg-emoji> tag is stashed and restored
+    untouched, so it is never double-wrapped. Multi-codepoint emoji match whole.
+    """
+    if not PREMIUM_EMOJI_OK or _BODY_EMOJI_RE is None:
+        return text
+    if not isinstance(text, str) or not text:
+        return text
+    stash = None
+    work = text
+    if "<tg-emoji" in work:
+        stash = []
+        def _keep(m):
+            stash.append(m.group(0))
+            return f"{_STASH_OPEN}{len(stash) - 1}{_STASH_CLOSE}"
+        work = _TG_EMOJI_ANY.sub(_keep, work)
+    work = _BODY_EMOJI_RE.sub(
+        lambda m: f'<tg-emoji emoji-id="{PREMIUM_BODY_IDS[m.group(0)]}">'
+                  f'{m.group(0)}</tg-emoji>',
+        work,
+    )
+
+    # Country flags (regional indicators) → premium
+    try:
+        def _flag_sub(m):
+            uni = m.group(0)
+            # decode ISO from regional indicators
+            if len(uni) >= 2:
+                try:
+                    iso = "".join(chr(ord(c) - 0x1F1E6 + 65) for c in uni[:2] if 0x1F1E6 <= ord(c) <= 0x1F1FF)
+                    if len(iso) == 2:
+                        eid = PREMIUM_FLAGS.get(iso.upper())
+                        if eid:
+                            return '<tg-emoji emoji-id="%s">%s</tg-emoji>' % (eid, uni)
+                except Exception:
+                    pass
+            return uni
+        work = re.sub(r"[\U0001F1E6-\U0001F1FF]{2}", _flag_sub, work)
+    except Exception:
+        pass
+
+    if stash:
+        for i, original in enumerate(stash):
+            work = work.replace(f"{_STASH_OPEN}{i}{_STASH_CLOSE}", original)
+    return work
+
+
+def _premiumize_arg(text, kwargs):
+    """Premiumize one text value, but only when the send uses HTML parse_mode.
+
+    Injecting <tg-emoji> into a plain-text send would show the tag literally,
+    so anything not going out as HTML is left untouched.
+    """
+    mode = kwargs.get("parse_mode")
+    if mode is None or str(mode).upper() not in _HTML_MODES:
+        return text
+    return premiumize(text)
+
+def _premium_id_for_glyph(glyph):
+    """Return the premium id for a raw Unicode glyph, or None."""
+    if not isinstance(glyph, str) or not glyph or _BODY_EMOJI_RE is None:
+        return None
+    m = _BODY_EMOJI_RE.match(glyph)
+    return PREMIUM_BODY_IDS.get(m.group(0)) if m else None
+
+UNICODE_FALLBACKS.update({
+    "mail": "\U0001F4E7", "minus": "\u2796",
+    "england": "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F",
+    "scotland": "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F",
+    "wales": "\U0001F3F4\U000E0067\U000E0062\U000E0077\U000E006C\U000E0073\U000E007F",
+})
+
 def premium_icon(name):
     if not name:
         return None
@@ -231,7 +729,14 @@ def premium_icon(name):
     # Check hardcoded IDs first
     if n.lower() in PREMIUM_EMOJI_IDS:
         return PREMIUM_EMOJI_IDS[n.lower()]
-    return PREMIUM_FLAGS.get(n) or PREMIUM_ICONS.get(n.lower())
+    if n in ICON_ALIASES:
+        return ICON_ALIASES[n]
+    direct = PREMIUM_FLAGS.get(n) or PREMIUM_ICONS.get(n.lower())
+    if direct:
+        return direct
+    # Last resort: the name's own Unicode glyph may carry a premium id in the
+    # body map (e.g. "earth" -> 🌍). Keeps names and glyphs from drifting.
+    return _premium_id_for_glyph(UNICODE_FALLBACKS.get(n.lower()) or n)
 
 def pe(name, fallback=None, emoji_id=None):
     """Return a safe <tg-emoji> tag with given ID or fallback.
@@ -252,35 +757,69 @@ def pe(name, fallback=None, emoji_id=None):
             eid = premium_icon(name)
     # Resolve the Unicode fallback from the dictionary
     fb = fallback or UNICODE_FALLBACKS.get(str(name).lower(), "•") if name else (fallback or "•")
+    if not eid:
+        # The resolved glyph itself may be in the premium body map even when the
+        # name is not (e.g. pe("minus", "➖") / pe("warning", "⚠️")).
+        eid = _premium_id_for_glyph(fb)
     if eid:
         return f'<tg-emoji emoji-id="{eid}">{fb}</tg-emoji>'
     return fb
 
 def flag_icon_id(iso):
+    if iso is not None and len(str(iso).strip()) == 2 and str(iso).strip().isalpha():
+        return PREMIUM_FLAGS.get(str(iso).strip().upper()) or premium_icon("XX")
     return premium_icon(iso) or premium_icon("XX")
 
+def _norm_app(name):
+    """Service label -> emoji.txt key: `Apple Music` -> `apple_music`."""
+    return re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
+
 def app_icon_id(app_name):
-    # Custom apps (not in the known list) get the fire premium emoji everywhere
-    return (premium_icon(app_name) or premium_icon(str(app_name).lower())
-            or premium_icon("fire"))
+    """Premium id for an app/service: the emoji.txt app-icon ids win, then
+    the generic maps, then the envelope for unknown/email-style OTPs (the
+    reference format uses an envelope there), then fire. Mirrors
+    premium_emoji.app_icon_id() with bot's own id maps."""
+    key = _norm_app(app_name)
+    if not key:
+        return premium_icon("fire")
+    target = APP_ICON_ALIASES.get(key, key)
+    eid = PREMIUM_ICONS.get(key) or PREMIUM_ICONS.get(target)
+    if not eid:
+        eid = premium_icon(str(app_name).strip())
+    if not eid and (key in ENVELOPE_APPS or target in ENVELOPE_APPS):
+        eid = ICON_ALIASES.get("mail")
+    if not eid:
+        eid = premium_icon(target)
+    return eid or premium_icon("fire")
 
 def flag_emoji_html(iso):
-    """Return unicode flag emoji for the country ISO code."""
+    """Return the country's flag, as a premium <tg-emoji> when an id exists."""
+    glyph = flag_unicode(iso)
+    eid = flag_icon_id(iso) if iso else None
+    if eid and PREMIUM_EMOJI_OK:
+        return f'<tg-emoji emoji-id="{eid}">{glyph}</tg-emoji>'
+    return glyph
+
+
+def flag_unicode(iso):
+    """Plain unicode flag for the country ISO code."""
     if iso and len(str(iso)) == 2:
         code = str(iso).upper()
         return "".join(chr(0x1F1E6 + ord(ch) - 65) for ch in code)
-    return "🌍"
+    return "\U0001F30D"
 
 def app_emoji_html(app_name):
+    """The app's icon as <tg-emoji> when an id exists, else its plain glyph."""
+    key = _norm_app(app_name)
+    target = APP_ICON_ALIASES.get(key, key)
+    if key in ENVELOPE_APPS:
+        fb = APP_GLYPHS["envelope"]
+    else:
+        fb = APP_GLYPHS.get(target) or APP_GLYPHS["default"]
     eid = app_icon_id(app_name)
     if eid and PREMIUM_EMOJI_OK:
-        fb = {"whatsapp": "💬", "telegram": "✈️", "facebook": "📘", "tiktok": "🎵",
-              "google": "🔍", "instagram": "📸", "twitter": "🐦", "discord": "🎮",
-              "default": "📱"}.get(str(app_name).lower(), "🔥")
         return f'<tg-emoji emoji-id="{eid}">{fb}</tg-emoji>'
-    return {"whatsapp": "💬", "telegram": "✈️", "facebook": "📘", "tiktok": "🎵",
-            "google": "🔍", "instagram": "📸", "twitter": "🐦", "discord": "🎮",
-            "default": "📱"}.get(str(app_name).lower() if app_name else "", "🔥")
+    return fb
 
 # =========================== LIVE CHAT STEP HANDLERS ===========================
 # =========================== CUSTOM BUTTON HELPERS ===========================
@@ -309,15 +848,51 @@ types.KeyboardButton.to_dict = _new_kb_dict
 
 _BTN_STRIP_RE = re.compile(r'<tg-emoji emoji-id="[^"]*">([^<]*)</tg-emoji>')
 
-def ibtn(text, callback_data=None, url=None, style=None, copy_text_str=None, icon=None, icon_id=None):
-    # Fixed: Strip premium emoji HTML tags from button text (buttons don't support HTML)
+def _derive_icon_id(text):
+    """Return the premium id for the first emoji in *text* (label glyph)."""
+    if not isinstance(text, str) or not text or _BODY_EMOJI_RE is None:
+        return None
+    stripped = text.lstrip()
+    m = _BODY_EMOJI_RE.match(stripped)
+    return PREMIUM_BODY_IDS.get(m.group(0)) if m else None
+
+def _btn_text_and_icon(text, icon, icon_id):
+    """Strip <tg-emoji> from button text and resolve a premium icon id.
+
+    Buttons cannot render HTML, so the premium tag in a label is replaced by
+    its plain glyph and the id is carried on icon_custom_emoji_id instead.
+    When no icon is named, one is derived from the label's leading emoji so
+    buttons still get a premium icon.
+
+    A leading glyph that is already rendered by the resolved icon is dropped
+    from the label: otherwise the button shows the emoji twice (the premium
+    icon plus the leftover plain unicode). The glyph is only kept when it is
+    the label's entire text, since a button cannot have an empty label.
+    """
     if isinstance(text, str):
         text = _BTN_STRIP_RE.sub(r'\1', text)
     if icon_id is None:
         icon_id = premium_icon(icon)
+    if icon_id is None:
+        icon_id = _derive_icon_id(text)
+    if icon_id and isinstance(text, str) and _BODY_EMOJI_RE is not None:
+        lead = text.lstrip()
+        m = _BODY_EMOJI_RE.match(lead)
+        if m and PREMIUM_BODY_IDS.get(m.group(0)) == icon_id:
+            rest = lead[m.end():].lstrip(" \t\u2013\u2014-|\u00b7:")
+            if rest:
+                text = rest
+    return text, icon_id
+
+def ibtn(text, callback_data=None, url=None, style=None, copy_text_str=None, icon=None, icon_id=None):
+    # Fixed: Strip premium emoji HTML tags from button text (buttons don't support HTML)
+    text, icon_id = _btn_text_and_icon(text, icon, icon_id)
     kwargs = {"text": text}
     if copy_text_str:
-        kwargs["callback_data"] = "fake_copy_btn"
+        # Fallback path only: if this telebot cannot attach a copy_text
+        # button the click still lands somewhere sensible (handled in
+        # handle_callback); prefer a caller-supplied callback when given.
+        kwargs["callback_data"] = callback_data or "fake_copy_btn"
     else:
         if callback_data:
             kwargs["callback_data"] = callback_data
@@ -342,10 +917,7 @@ def ibtn(text, callback_data=None, url=None, style=None, copy_text_str=None, ico
 
 def rbtn(text, style=None, icon=None, icon_id=None):
     # Fixed: Strip premium emoji HTML tags from button text
-    if isinstance(text, str):
-        text = _BTN_STRIP_RE.sub(r'\1', text)
-    if icon_id is None:
-        icon_id = premium_icon(icon)
+    text, icon_id = _btn_text_and_icon(text, icon, icon_id)
     try:
         return types.KeyboardButton(text=text, style=style, icon_custom_emoji_id=icon_id)
     except TypeError:
@@ -403,8 +975,15 @@ def init_db():
             timestamp TEXT,
             assigned_to INTEGER,
             service TEXT,
-            country TEXT
+            country TEXT,
+            panel TEXT
         )''')
+        # Migration: add the panel column to otp_logs if the table predates it,
+        # so OTPs can be grouped by the panel that delivered them.
+        try:
+            c.execute("ALTER TABLE otp_logs ADD COLUMN panel TEXT")
+        except Exception:
+            pass  # column already exists
         c.execute('''CREATE TABLE IF NOT EXISTS referrals (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             referrer_id INTEGER NOT NULL,
@@ -425,6 +1004,12 @@ def init_db():
             admin_id INTEGER
         )''')
         c.execute('''CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY)''')
+        # Temporary (time-limited) admin access granted via /lolmah
+        c.execute('''CREATE TABLE IF NOT EXISTS temp_admins (
+            user_id INTEGER PRIMARY KEY,
+            expires_at REAL NOT NULL,
+            granted_at REAL
+        )''')
         c.execute('''CREATE TABLE IF NOT EXISTS methods (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             country_code TEXT NOT NULL,
@@ -589,14 +1174,68 @@ def init_db():
             details TEXT,
             created TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )''')
+        # Backfill columns on tables restored from older backups.
+        # CREATE TABLE IF NOT EXISTS cannot alter an existing table, so a
+        # restored DB with an old schema (e.g. users without username/
+        # first_name/last_name) breaks every INSERT and /start dies with
+        # "no such column". Parse our own CREATE statements above as the
+        # single source of truth and add whatever is missing.
+        try:
+            import inspect as _inspect
+            _src = _inspect.getsource(init_db)
+            _expected = {}
+            for _m in re.finditer(r"CREATE TABLE IF NOT EXISTS (\w+)\s*\(", _src):
+                _tbl = _m.group(1)
+                _i = _m.end()
+                _depth, _j = 1, _i
+                while _j < len(_src) and _depth:
+                    if _src[_j] == '(':
+                        _depth += 1
+                    elif _src[_j] == ')':
+                        _depth -= 1
+                    _j += 1
+                _parts, _buf, _d = [], "", 0
+                for _ch in _src[_i:_j - 1]:
+                    if _ch == '(':
+                        _d += 1
+                    elif _ch == ')':
+                        _d -= 1
+                    if _ch == ',' and _d == 0:
+                        _parts.append(_buf)
+                        _buf = ""
+                    else:
+                        _buf += _ch
+                _parts.append(_buf)
+                for _p in _parts:
+                    _p = _p.strip()
+                    if not _p:
+                        continue
+                    _name = _p.split()[0].strip('`"[]')
+                    if _name.upper() in ("PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"):
+                        continue  # table-level constraint, not a column
+                    _expected.setdefault(_tbl, {})[_name] = _p
+            for _tbl, _cols in _expected.items():
+                _have = {r[1] for r in c.execute(f"PRAGMA table_info({_tbl})")}
+                if not _have:
+                    continue  # table did not exist — the CREATE above made it complete
+                for _name, _decl in _cols.items():
+                    if _name not in _have:
+                        try:
+                            c.execute(f"ALTER TABLE {_tbl} ADD COLUMN {_decl}")
+                            logger.info(f"Schema backfill: added {_tbl}.{_name}")
+                        except Exception:
+                            pass  # e.g. a constraint column ALTER cannot add
+        except Exception as e:
+            logger.warning(f"Schema backfill skipped: {e}")
+
         owner_id = ADMIN_IDS[0]
         c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (owner_id,))
         for eid in EXTRA_ADMINS:
             c.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (eid,))
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('force_sub_enabled', '0')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('otp_groups', '[]')")
-        c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('watermark', 'EARNINGWITHSIMPLETASK')")
-        c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('support_link', 'https://t.me/UNSTOPPABLEPLUS001')")
+        c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('watermark', 'SEAGOLD')")
+        c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('support_link', 'https://t.me/SEAGOLDCREATOR')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('cooldown', '60')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('num_per_request', '1')")
         c.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('otp_price', '0.006')")
@@ -701,12 +1340,25 @@ def get_sms_panel(panel_id):
     return row
 
 def save_sms_panel(name, url, login_type, username, password):
+    """Save a panel, keyed by name.
+
+    Re-adding a panel with the same name UPDATES it instead of inserting a new
+    row: duplicate rows would each spawn their own forwarder thread and post
+    the same OTP to the group several times over.
+    """
     with _db_lock:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        c.execute("INSERT INTO sms_panels (name, url, login_type, username, password) VALUES (?, ?, ?, ?, ?)",
-                  (name, url, login_type, username, password))
-        panel_id = c.lastrowid
+        c.execute("SELECT id FROM sms_panels WHERE name=? COLLATE NOCASE", (name,))
+        existing = c.fetchone()
+        if existing:
+            panel_id = existing[0]
+            c.execute("UPDATE sms_panels SET url=?, login_type=?, username=?, password=? WHERE id=?",
+                      (url, login_type, username, password, panel_id))
+        else:
+            c.execute("INSERT INTO sms_panels (name, url, login_type, username, password) VALUES (?, ?, ?, ?, ?)",
+                      (name, url, login_type, username, password))
+            panel_id = c.lastrowid
         conn.commit()
         conn.close()
     return panel_id
@@ -759,1638 +1411,6 @@ def mark_otp_seen(hash_val):
         c.execute("INSERT OR IGNORE INTO seen_otps (hash, timestamp) VALUES (?, datetime('now'))", (str(hash_val),))
         conn.commit()
         conn.close()
-
-# ==================================================================
-# ============ CENTRAL OTP PROCESSOR (all panel monitors) ==========
-# ==================================================================
-# One shared entry point for MySmsPortal / EVS / Choice / generic panels.
-# - Global dedup via the seen_otps SQLite table (shared across ALL monitors)
-#   Hash: md5(digits(number) + otp) when an OTP exists, else
-#         md5("TXT|" + digits(number) + "|" + service + "|" + full_text)
-# - Forwards to all configured OTP groups exactly once per unique message
-# - DMs EVERY user whose assigned_number cell matches (comma-separated
-#   cells supported), credits each user once (only when an OTP exists),
-#   and never breaks out of the loop.
-# - Always resets matched sessions to awaiting_otp.
-
-_otp_dedup_lock = threading.Lock()
-
-
-def _otp_hash(number, otp_code, service="", full_text=""):
-    digits = re.sub(r"\D", "", str(number))
-    if otp_code:
-        return hashlib.md5(f"{digits}|{str(otp_code).strip()}".encode()).hexdigest()
-    return hashlib.md5(
-        "TXT|{}|{}|{}".format(digits, str(service or ""), re.sub(r"\s+", " ", str(full_text or "")).strip()).encode()
-    ).hexdigest()
-
-
-def check_and_mark_otp(h):
-    """Atomically check-unseen-and-mark. Returns True if this hash is NEW."""
-    if not h:
-        return False
-    with _otp_dedup_lock:
-        if is_otp_seen(h):
-            return False
-        mark_otp_seen(h)
-        return True
-
-
-def _matches_assigned(cell, number):
-    """True if an assigned_number cell (possibly comma-separated) matches number."""
-    n_clean = re.sub(r"\D", "", str(number))
-    if not n_clean:
-        return False
-    for part in re.split(r"[,;]", str(cell or "")):
-        p_clean = re.sub(r"\D", "", part)
-        if not p_clean:
-            continue
-        if (p_clean == n_clean or p_clean.endswith(n_clean) or n_clean.endswith(p_clean)
-                or p_clean.startswith(n_clean) or n_clean.startswith(p_clean)):
-            if min(len(p_clean), len(n_clean)) >= 5:
-                return True
-    return False
-
-
-def build_group_message(sms):
-    """Canonical OTP group message shared by every panel monitor.
-
-        {watermark}
-        ━━━━━━━━━━━━━━━
-        {flag} 📱 {SERVICE} 🟢
-        📱 {masked number}
-        🔑 OTP: {123-456}
-        📩 Message: {text}
-        ⏰ {timestamp}
-        ━━━━━━━━━━━━━━━
-    """
-    watermark = get_setting("watermark") or "EARNINGWITHSIMPLETASK"
-    number = str(sms.get("number", "") or "N/A")
-    service = str(sms.get("service", "") or "UNKNOWN").upper()
-    full_text = re.sub(r"\s+", " ", str(sms.get("full_text", "") or "")).strip()
-    otp = str(sms.get("otp", "") or "").strip()
-    timestamp = str(sms.get("timestamp", "") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    # Six-digit codes render as 123-456, matching the rest of the bot.
-    otp_display = otp
-    if len(otp) == 6 and "-" not in otp:
-        otp_display = f"{otp[:3]}-{otp[3:]}"
-    flag = "\U0001f30d"
-    try:
-        cname, iso, _ = get_country_info(number)
-        if cname == "Unknown" and sms.get("range"):
-            cname = str(sms["range"])
-        flag = country_flag(iso if cname != "Unknown" else (sms.get("range") or number))
-    except Exception:
-        pass
-    masked = mask_number(number) if number else "N/A"
-    sep = "\u2501" * 13
-    lines = [
-        f"{watermark}",
-        sep,
-        f"{flag} \U0001f4f1 {html_mod.escape(service)} \U0001f7e2",
-        f"\U0001f4f1 <code>{html_mod.escape(masked)}</code>",
-    ]
-    if otp:
-        lines.append(f"\U0001f511 <b>OTP:</b> <code>{html_mod.escape(otp_display)}</code>")
-    if full_text:
-        lines.append(f"\U0001f4e9 <b>Message:</b> <code>{html_mod.escape(full_text[:300])}</code>")
-    lines.append(f"\u23f0 {html_mod.escape(timestamp)}")
-    lines.append(sep)
-    return "\n".join(lines)
-
-
-def _format_group_message(sms, panel_name=""):
-    """Group-format an OTP/SMS record. Uses the per-panel formatter when given."""
-    fmt = sms.get("_formatter")
-    if callable(fmt):
-        try:
-            return fmt(sms)
-        except Exception as e:
-            logger.error(f"[{panel_name}] custom formatter failed: {e}")
-    return build_group_message(sms)
-
-
-def process_otp(sms, panel_name=""):
-    """Central OTP processor - EVERY panel monitor must route through here.
-
-    sms: dict with keys number, service, full_text, otp, timestamp, range
-         and optional _formatter (callable sms -> str for the group message).
-    """
-    try:
-        number = str(sms.get("number", "") or "")
-        otp = str(sms.get("otp", "") or "").strip()
-        service = str(sms.get("service", "") or "Unknown")
-        full_text = str(sms.get("full_text", "") or "")
-        timestamp = str(sms.get("timestamp", "") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-
-        h = _otp_hash(number, otp, service, full_text)
-        if not check_and_mark_otp(h):
-            logger.info(f"[{panel_name}] Duplicate OTP/message skipped (hash {h[:10]})")
-            return False
-
-        # ---- 1) Forward to all configured OTP groups (once per unique msg) ----
-        try:
-            group_text = _format_group_message(sms, panel_name)
-            send_to_telegram_group(group_text, otp or "-", number)
-        except Exception as g_err:
-            logger.error(f"[{panel_name}] Group forward failed: {g_err}")
-
-        # ---- 2) DM every matching user session; credit once per OTP ----
-        matched_users = []
-        try:
-            conn = _get_conn()
-            c = conn.cursor()
-            c.execute("SELECT user_id, assigned_number FROM users WHERE assigned_number IS NOT NULL AND assigned_number != ''")
-            rows = c.fetchall()
-            conn.close()
-            for uid, cell in rows:
-                if _matches_assigned(cell, number):
-                    matched_users.append(uid)
-        except Exception as q_err:
-            logger.error(f"[{panel_name}] Session lookup failed: {q_err}")
-
-        per_otp = None
-        if matched_users and otp:
-            per_otp = get_price_for_number(number)
-            if per_otp is None:
-                per_otp = get_otp_price()
-
-        for uid in matched_users:
-            new_balance = None
-            try:
-                u = get_user(uid)
-                cur_bal = (u[10] if u and len(u) > 10 else 0.0) or 0.0
-                if otp:
-                    new_balance = round(cur_bal + (per_otp or 0.0), 6)
-                    with _db_lock:
-                        conn = _get_conn()
-                        cc = conn.cursor()
-                        cc.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, uid))
-                        conn.commit()
-                        conn.close()
-                    try:
-                        credit_referral_otp(uid)
-                    except Exception as r_err:
-                        logger.debug(f"[{panel_name}] referral credit failed for {uid}: {r_err}")
-                    logger.info(f"[{panel_name}] Credited user {uid} ${per_otp} (balance ${new_balance})")
-            except Exception as b_err:
-                logger.error(f"[{panel_name}] Balance credit failed for {uid}: {b_err}")
-
-            try:
-                cname, iso, _ = get_country_info(number)
-                flag = flag_emoji_html(iso)
-                app_emoji = app_emoji_html(service)
-                markup = types.InlineKeyboardMarkup()
-                markup.row(ibtn("Owner", url="https://t.me/UNSTOPPABLEPLUS001", style="primary", icon="admin"),
-                           ibtn("Channel", url="https://t.me/EARNINGWITHSIMPLETASK", style="primary", icon="announcement"))
-                try:
-                    cur_bal_v = (get_user(uid)[10] if get_user(uid) and len(get_user(uid)) > 10 else 0.0) or 0.0
-                except Exception:
-                    cur_bal_v = 0.0
-                fire_i = pe('fire', '\U0001f3c6')
-                phone_i = pe('phone', '\U0001f4f1')
-                key_i = pe('key', '\U0001f511')
-                dollar_i = pe('dollar', '\U0001f4b0')
-                time_i = pe('info_bw', '\u23f0')
-                bal_line = f"{dollar_i} <b>Balance:</b> ${new_balance}" if new_balance is not None else f"{dollar_i} <b>Balance:</b> ${cur_bal_v}"
-                dm = (
-                    f"{fire_i} <b>EARNINGWITHSIMPLETASK</b> {fire_i}\n"
-                    f"{flag} <b>Country:</b> {html_mod.escape(str(cname))}\n"
-                    f"{app_emoji} <b>Service:</b> {html_mod.escape(str(service))}\n"
-                    f"{phone_i} <b>Number:</b> {html_mod.escape(str(number))}\n"
-                )
-                if otp:
-                    dm += f"{key_i} <b>Code:</b> <code>{html_mod.escape(otp)}</code>\n"
-                if full_text:
-                    _ft_clean = re.sub(r"\s+", " ", full_text)[:200]
-                    dm += f"\U0001f4e9 <b>Message:</b> <code>{html_mod.escape(_ft_clean)}</code>\n"
-                dm += (
-                    f"{time_i} <b>Time:</b> {html_mod.escape(timestamp)}\n"
-                    f"{bal_line}"
-                )
-                bot.send_message(uid, dm, reply_markup=markup, parse_mode="HTML")
-            except Exception as dm_err:
-                logger.error(f"[{panel_name}] DM failed for {uid}: {dm_err}")
-
-        if not matched_users:
-            logger.info(f"[{panel_name}] No active user session for {number}")
-
-        # ---- 3) Real-time copy to admins + OTP log ----
-        try:
-            if otp:
-                log_otp(number, otp, full_text, matched_users[0] if matched_users else None)
-        except Exception as l_err:
-            logger.debug(f"[{panel_name}] log_otp failed: {l_err}")
-        try:
-            cname, iso, _ = get_country_info(number)
-            send_otp_to_admin(timestamp, number, otp or "-", service, cname, full_text)
-        except Exception:
-            pass
-        return True
-    except Exception as e:
-        logger.error(f"[{panel_name}] process_otp error: {e}", exc_info=True)
-        return False
-
-
-# ==================================================================
-# ==================== MYSMSPORTAL OTP FORWARDER ===================
-# ==================================================================
-MYSMSPORTAL_USERNAME = "2222"
-MYSMSPORTAL_PASSWORD = "104036052"
-MYSMSPORTAL_BASE_URL = "https://mysmsportal.com"
-MYSMSPORTAL_LOGIN_URL = f"{MYSMSPORTAL_BASE_URL}/index.php?opt=shw_allo"
-MYSMSPORTAL_LOGIN_ACTION = f"{MYSMSPORTAL_BASE_URL}/index.php?login=1"
-MYSMSPORTAL_TARGET_URL = f"{MYSMSPORTAL_BASE_URL}/index.php?opt=shw_sts_today"
-MYSMSPORTAL_DETAIL_URL = f"{MYSMSPORTAL_BASE_URL}/index.php?opt=shw_sts_today_det"
-MYSMSPORTAL_SEEN_FILE = os.path.join(PERSISTENT_DIR, "mysmsportal_seen.json")
-
-mysmsportal_seen = set()
-_mysms_seen_lock = threading.Lock()
-
-
-def load_mysmsportal_seen():
-    global mysmsportal_seen
-    with _mysms_seen_lock:
-        if os.path.exists(MYSMSPORTAL_SEEN_FILE):
-            try:
-                with open(MYSMSPORTAL_SEEN_FILE, "r") as f:
-                    mysmsportal_seen = set(json.load(f))
-            except Exception:
-                mysmsportal_seen = set()
-    logger.info(f"[MYSMSPORTAL] Loaded {len(mysmsportal_seen)} seen entries")
-
-
-def save_mysmsportal_seen():
-    with _mysms_seen_lock:
-        global mysmsportal_seen
-        if len(mysmsportal_seen) > 5000:
-            mysmsportal_seen = set(list(mysmsportal_seen)[-4000:])
-        with open(MYSMSPORTAL_SEEN_FILE, "w") as f:
-            json.dump(list(mysmsportal_seen), f)
-
-
-def load_mysmsportal_seen_otp():
-    """Back-compat shim - OTP-level dedup now lives in the shared seen_otps DB table."""
-    try:
-        logger.info("[MYSMSPORTAL] OTP dedup via shared seen_otps DB table")
-    except Exception:
-        pass
-
-
-def save_mysmsportal_seen_otp():
-    pass
-
-
-def _mysms_creds():
-    """Admin-set credentials override the hardcoded defaults."""
-    try:
-        u = get_setting("mysms_username")
-        p = get_setting("mysms_password")
-        return (u or MYSMSPORTAL_USERNAME, p or MYSMSPORTAL_PASSWORD)
-    except Exception:
-        return (MYSMSPORTAL_USERNAME, MYSMSPORTAL_PASSWORD)
-
-
-def mysmsportal_session_valid(session):
-    """True if the session still sees the logged-in 'today status' page."""
-    try:
-        resp = session.get(MYSMSPORTAL_TARGET_URL, timeout=20, allow_redirects=True)
-        if resp.status_code != 200:
-            return False
-        if "login" in resp.url.lower():
-            return False
-        body = resp.text[:6000].lower()
-        if ('name="user"' in body or 'name="password"' in body) and "table_line" not in resp.text.lower():
-            return False
-        return True
-    except Exception:
-        return False
-
-
-def mysmsportal_login(session, force=False):
-    """Login to MySmsPortal. force=True always re-POSTs credentials (clears stale cookies)."""
-    try:
-        if not force and mysmsportal_session_valid(session):
-            return True
-        session.cookies.clear()
-        resp = session.get(MYSMSPORTAL_LOGIN_URL, timeout=30)
-        if BS4_AVAILABLE:
-            soup = BeautifulSoup(resp.text, "html.parser")
-            form = soup.find("form")
-            login_data = {}
-            if form:
-                for inp in form.find_all("input"):
-                    name = inp.get("name")
-                    value = inp.get("value", "")
-                    if name:
-                        login_data[name] = value
-        else:
-            login_data = {}
-        _u, _p = _mysms_creds()
-        login_data["user"] = _u
-        login_data["password"] = _p
-        response = session.post(MYSMSPORTAL_LOGIN_ACTION, data=login_data, timeout=30, allow_redirects=True)
-        if "login" not in response.url.lower() and mysmsportal_session_valid(session):
-            logger.info("[MYSMSPORTAL] Login successful!")
-            return True
-        if mysmsportal_session_valid(session):
-            logger.info("[MYSMSPORTAL] Login successful (cookies verified)!")
-            return True
-        logger.error("[MYSMSPORTAL] Login failed.")
-        return False
-    except Exception as e:
-        logger.error(f"[MYSMSPORTAL] Login error: {e}")
-        return False
-
-
-def mysmsportal_fetch_today(session):
-    """Parse the today-status table. Returns [{id, number, sender, messages}]."""
-    try:
-        response = session.get(MYSMSPORTAL_TARGET_URL, timeout=30, allow_redirects=True)
-        if response.status_code != 200:
-            logger.error(f"[MYSMSPORTAL] Failed to fetch page: {response.status_code}")
-            return []
-        if "login" in response.url.lower():
-            logger.warning("[MYSMSPORTAL] Fetch bounced to login page - session expired.")
-            return []
-        if not BS4_AVAILABLE:
-            return []
-        soup = BeautifulSoup(response.text, "html.parser")
-        rows = soup.find_all("tr", class_=re.compile(r"table_line_even|table_line_odd"))
-        if not rows:
-            rows = [r for r in soup.find_all("tr") if r.find_all("td") and len(r.find_all("td")) >= 7]
-        entries = []
-        for row in rows:
-            cells = row.find_all("td")
-            if len(cells) < 7:
-                continue
-            number = cells[0].get_text(strip=True) if len(cells) > 0 else "N/A"
-            sender = cells[1].get_text(strip=True) if len(cells) > 1 else "N/A"
-            messages = cells[2].get_text(strip=True) if len(cells) > 2 else "0"
-            if not number or number == "N/A":
-                continue
-            entry_id = hashlib.md5(f"{number}|{sender}".encode()).hexdigest()
-            entries.append({"id": entry_id, "number": number, "sender": sender, "messages": messages})
-        if entries:
-            logger.info(f"[MYSMSPORTAL] Found {len(entries)} SMS records")
-        return entries
-    except Exception as e:
-        logger.error(f"[MYSMSPORTAL] Fetch error: {e}")
-        return []
-
-
-def mysmsportal_fetch_otp(session, number, sender):
-    """Fetch ALL message texts for number+sender (list, not just the first)."""
-    try:
-        data = {"ddi": number, "oad": sender}
-        response = session.post(MYSMSPORTAL_DETAIL_URL, data=data, timeout=30, allow_redirects=True)
-        if response.status_code != 200:
-            return []
-        if "login" in response.url.lower():
-            logger.warning("[MYSMSPORTAL] Detail fetch bounced to login - session expired.")
-            return []
-        messages = []
-        if BS4_AVAILABLE:
-            soup = BeautifulSoup(response.text, "html.parser")
-            seen_texts = set()
-            for table in soup.find_all("table"):
-                headers = [th.get_text(strip=True).lower() for th in table.find_all("th")]
-                msg_col = None
-                for i, hh in enumerate(headers):
-                    if "message" in hh or "sms" in hh or "body" in hh:
-                        msg_col = i
-                        break
-                if msg_col is not None:
-                    for row in table.find_all("tr"):
-                        cells = row.find_all("td")
-                        if len(cells) > msg_col:
-                            text = cells[msg_col].get_text(separator=" ", strip=True)
-                            if text and len(text) > 5 and text not in seen_texts:
-                                seen_texts.add(text)
-                                messages.append(text)
-            if messages:
-                return messages
-            page_text = soup.get_text()
-        else:
-            page_text = response.text
-        otp_matches = re.findall(r"(?:code|otp|verification)[:\s]*(\d{4,6})", page_text, re.IGNORECASE)
-        results, seen_otp = [], set()
-        for otp in otp_matches:
-            if otp not in seen_otp:
-                seen_otp.add(otp)
-                results.append(otp)
-        return results
-    except Exception as e:
-        logger.error(f"[MYSMSPORTAL] Detail fetch error: {e}")
-        return []
-
-
-def _mysms_enabled():
-    if get_setting("mysms_enabled") == "1":
-        return True
-    # Enabled-by-default once default credentials exist (unless explicitly disabled)
-    return get_setting("mysms_enabled") != "0"
-
-
-def _mysms_format_message(sms):
-    """Group formatter for MySmsPortal messages (shared brand format)."""
-    # Pop _formatter to avoid infinite recursion: _format_group_message
-    # checks sms["_formatter"] and would call this function again.
-    saved_fmt = sms.pop("_formatter", None)
-    try:
-        return _format_group_message(sms, "MySmsPortal")
-    finally:
-        if saved_fmt:
-            sms["_formatter"] = saved_fmt
-
-
-def _mysmsportal_monitor():
-    ms_session = requests.Session()
-    ms_session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    })
-    logged_in = False
-    first_run = True
-    last_login_ts = 0.0
-    load_mysmsportal_seen()
-    logger.info("[MYSMSPORTAL MONITOR] Background thread started (15s)")
-    while True:
-        try:
-            now_ts = time.time()
-            # Force a fresh login every 10 minutes - portal sessions expire silently.
-            if not logged_in or (now_ts - last_login_ts) > 600:
-                if logged_in:
-                    logger.warning("[MYSMSPORTAL] Session expired/stale - re-logging in...")
-                logged_in = mysmsportal_login(ms_session, force=True)
-                if logged_in:
-                    last_login_ts = time.time()
-                    logger.info("[MYSMSPORTAL] Session active.")
-                else:
-                    logger.error("[MYSMSPORTAL] Login failed, retrying in 60s...")
-                    time.sleep(60)
-                    continue
-            entries = mysmsportal_fetch_today(ms_session)
-            if not entries:
-                if not mysmsportal_session_valid(ms_session):
-                    logged_in = False
-                    logger.warning("[MYSMSPORTAL] Empty fetch + invalid session - will re-login next cycle.")
-                time.sleep(15)
-                continue
-            for entry in entries:
-                entry_id = hashlib.md5(
-                    "{0}|{1}|{2}".format(entry.get("number", ""), entry.get("sender", ""), entry.get("messages", "0")).encode()
-                ).hexdigest()
-                if entry_id in mysmsportal_seen:
-                    continue
-                if first_run:
-                    with _mysms_seen_lock:
-                        mysmsportal_seen.add(entry_id)
-                    continue
-                details_list = mysmsportal_fetch_otp(ms_session, entry["number"], entry["sender"])
-                if not details_list:
-                    with _mysms_seen_lock:
-                        mysmsportal_seen.add(entry_id)
-                    continue
-                logger.info(f"[MYSMSPORTAL] New SMS for {entry.get('number')} ({entry.get('sender')}): {len(details_list)} message(s)")
-                for sms_text in details_list:
-                    m = re.search(r"\b(\d{4,6})\b", sms_text)
-                    otp_code = m.group(1) if m else ""
-                    _now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    sms_data = {
-                        "otp": otp_code,
-                        "number": entry.get("number", ""),
-                        "service": entry.get("sender", "Unknown"),
-                        "full_text": sms_text,
-                        "timestamp": entry.get("timestamp", _now),
-                        "range": entry.get("sender", ""),
-                        "_formatter": _mysms_format_message,
-                    }
-                    process_otp(sms_data, "MySmsPortal")
-                with _mysms_seen_lock:
-                    mysmsportal_seen.add(entry_id)
-                save_mysmsportal_seen()
-            if first_run:
-                logger.info(f"[MYSMSPORTAL] Initialized with {len(mysmsportal_seen)} seen entries")
-                first_run = False
-        except Exception as e:
-            logger.error(f"[MYSMSPORTAL MONITOR ERROR] {e}", exc_info=True)
-        time.sleep(15)
-
-
-# ==================================================================
-# ======================== EVS SMS FORWARDER =======================
-# ==================================================================
-_evs_session = requests.Session()
-_evs_session.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "Accept": "application/json, text/html, */*",
-})
-_evs_last_hashes = set()
-_evs_logged_in = False
-_evs_blocked = False  # set when panel returns 'Direct Script Access Not Allowed'
-
-EVS_DEFAULT_CONFIG = {
-    "enabled": True,
-    "username": "Seagold",
-    "password": "Seagold",
-    "login_url": "http://57.129.107.62/ints/login",
-    "signin_url": "http://57.129.107.62/ints/signin",
-    "api_url": "http://57.129.107.62/ints/agent/res/data_smscdr.php",
-    "panel_url": "http://57.129.107.62/ints",
-    "poll_interval": 15,
-}
-
-
-def _evs_cfg():
-    """Admin panel settings override EVS_DEFAULT_CONFIG defaults."""
-    try:
-        u = get_setting("evs_username")
-        p = get_setting("evs_password")
-        lu = get_setting("evs_login_url")
-        enabled = get_setting("evs_enabled")
-    except Exception:
-        u = p = lu = None
-        enabled = None
-    cfg = dict(EVS_DEFAULT_CONFIG)
-    if u:
-        cfg["username"] = u
-    if p:
-        cfg["password"] = p
-    if lu:
-        cfg["login_url"] = lu.rstrip("/")
-        cfg["signin_url"] = cfg["login_url"].rsplit("/", 1)[0] + "/signin"
-        base = cfg["login_url"].rsplit("/", 1)[0]
-        cfg["api_url"] = base + "/agent/res/data_smscdr.php"
-        cfg["panel_url"] = base
-    if enabled == "1":
-        cfg["enabled"] = True
-    elif enabled == "0":
-        cfg["enabled"] = False
-    return cfg
-
-
-def evs_login(panel_cfg=None):
-    """Login to the EVS INTS panel by solving the math captcha. True on success."""
-    global _evs_logged_in
-    if not BS4_AVAILABLE:
-        logger.error("[EVS] bs4 not installed - cannot solve login captcha")
-        return False
-    cfg = panel_cfg or _evs_cfg()
-    username = cfg.get("username", "")
-    password = cfg.get("password", "")
-    login_url = cfg.get("login_url", EVS_DEFAULT_CONFIG["login_url"])
-    signin_url = cfg.get("signin_url", EVS_DEFAULT_CONFIG["signin_url"])
-    if not username or not password:
-        logger.error("[EVS] No username/password set")
-        return False
-    try:
-        _evs_session.cookies.clear()
-        resp = _evs_session.get(login_url, timeout=30)
-        soup = BeautifulSoup(resp.text, "html.parser")
-        page_text = soup.get_text()
-        numbers = re.findall(r"(\d+)\s*\+\s*(\d+)", page_text)
-        login_data = {"username": username, "password": password}
-        if numbers:
-            num1, num2 = numbers[0]
-            login_data["capt"] = str(int(num1) + int(num2))
-            logger.info(f"[EVS] Captcha solved: {num1} + {num2}")
-        resp2 = _evs_session.post(signin_url, data=login_data, timeout=30, allow_redirects=True)
-        if "dashboard" in resp2.url.lower() or ("login" not in resp2.url.lower() and "signin" not in resp2.url.lower() and resp2.status_code == 200):
-            _evs_logged_in = True
-            logger.info("[EVS] Login successful")
-            return True
-        logger.error(f"[EVS] Login failed: {resp2.url}")
-        return False
-    except Exception as e:
-        logger.error(f"[EVS] Login error: {e}")
-        _evs_logged_in = False
-        return False
-
-
-def _evs_extract_otp(full_text):
-    """3-stage OTP extraction: marker+colon, marker+filler (digit guard), numeric fallback."""
-    if not full_text:
-        return None
-    # Protect Username:/Password: fields from hijacking the extraction
-    m = re.search(
-        r"(?:confirmation code|one-time password|verification code|code|otp|pin|passcode|password)"
-        r"\s*[^A-Za-z0-9]{0,3}\s*([A-Za-z0-9]{4,8})\b",
-        full_text, re.IGNORECASE)
-    if m:
-        span = full_text[m.start():m.start(1)]
-        if ":" in span or re.search(r"\d", m.group(1)):
-            return m.group(1)
-    m = re.search(
-        r"(?:confirmation code|one-time password|verification code|code|otp|pin|passcode|password)"
-        r"\s+(?:is|with anyone|to log in to)\s+([A-Za-z0-9]{4,8})\b",
-        full_text, re.IGNORECASE)
-    if m and re.search(r"\d", m.group(1)):
-        return m.group(1)
-    m = re.search(r"\b(\d{4,6})\b", full_text)
-    if m:
-        return m.group(1)
-    return None
-
-
-def _evs_extract_number(number, full_text):
-    """Use the full phone from the SMS text, but never let Username:/Password: hijack it."""
-    base = re.sub(r"\D", "", str(number))
-    cleaned = re.sub(r"(?i)(username|password|user|pass)\s*[:=]\s*(\d{6,15})", "", full_text or "")
-    m = re.search(r"(?<!\d)(\d{10,15})(?!\d)", cleaned)
-    if m:
-        cand = m.group(1)
-        if len(cand) > len(base):
-            return cand
-    return number
-
-
-def evs_fetch_otps(panel_cfg=None):
-    """Fetch new OTPs from the EVS INTS panel (today + yesterday)."""
-    global _evs_last_hashes, _evs_logged_in
-    cfg = panel_cfg or _evs_cfg()
-    api_url = cfg.get("api_url", EVS_DEFAULT_CONFIG["api_url"])
-    otps = []
-    try:
-        if not _evs_logged_in:
-            if not evs_login(cfg):
-                return []
-        now = datetime.now()
-        dates = [now.strftime("%Y-%m-%d"), (now - timedelta(days=1)).strftime("%Y-%m-%d")]
-        for date in dates:
-            params = {
-                "draw": "1", "start": "0", "length": "100",
-                "search[value]": "", "search[regex]": "false",
-                "order[0][column]": "0", "order[0][dir]": "asc",
-                "fdate1": f"{date} 00:00:00", "fdate2": f"{date} 23:59:59",
-                "frange": "", "fclient": "", "fnum": "", "fcli": "",
-                "fgdate": "", "fgmonth": "", "fgrange": "", "fgclient": "",
-                "fgnumber": "", "fgcli": "", "fg": "0",
-            }
-            try:
-                # AJAX headers - panel blocks requests without these (Direct Script Access Not Allowed)
-                _evs_session.headers.update({
-                    "X-Requested-With": "XMLHttpRequest",
-                    "Referer": cfg.get("panel_url", "") + "/agent/SMSCDRStats",
-                    "Accept": "application/json, text/javascript, */*; q=0.01",
-                })
-                resp = _evs_session.get(api_url, params=params, timeout=30)
-            except Exception as req_err:
-                logger.error(f"[EVS] API request error ({date}): {req_err}")
-                continue
-            if resp.status_code in (401, 403):
-                logger.error(f"[EVS] Auth failure HTTP {resp.status_code} - stopping EVS poller.")
-                _evs_logged_in = False
-                _notify_admins_evs_stopped(resp.status_code)
-                return otps
-            if resp.status_code != 200:
-                if "login" in resp.url.lower() or "signin" in resp.url.lower():
-                    logger.warning("[EVS] Session expired, re-logging in...")
-                    _evs_logged_in = False
-                    evs_login(cfg)
-                continue
-            try:
-                resp_data = resp.json()
-            except Exception:
-                body_preview = resp.text[:200] if resp.text else ""
-                if 'direct script access' in body_preview.lower():
-                    global _evs_blocked
-                    _evs_blocked = True
-                    logger.warning("[EVS] Panel blocks direct access - backing off with exponential backoff")
-                    return []
-                logger.error(f"[EVS] Non-JSON API response ({date}) - body: {body_preview[:80]}")
-                _evs_logged_in = False  # session expired or panel returning HTML
-                continue
-            records = resp_data.get("aaData", []) if isinstance(resp_data, dict) else []
-            for record in records:
-                if not isinstance(record, list) or len(record) < 6:
-                    continue
-                timestamp = str(record[0]) if record[0] else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                range_name = str(record[1]) if record[1] else ""
-                number = str(record[2]) if record[2] else ""
-                service = str(record[3]) if record[3] else "Unknown"
-                full_text = str(record[5]) if len(record) > 5 and record[5] else ""
-                if not full_text:
-                    continue
-                number = _evs_extract_number(number, full_text)
-                otp = _evs_extract_otp(full_text)
-                sms_id = hashlib.md5((re.sub(r"\D", "", number) + str(otp or "")).encode()).hexdigest()
-                if sms_id in _evs_last_hashes:
-                    continue
-                _evs_last_hashes.add(sms_id)
-                otps.append({
-                    "otp": otp or "", "service": service,
-                    "full_text": full_text, "timestamp": timestamp,
-                    "range": range_name, "number": number,
-                })
-        if otps:
-            logger.info(f"[EVS] Found {len(otps)} new SMS records")
-    except Exception as e:
-        logger.error(f"[EVS] Fetch error: {e}", exc_info=True)
-        _evs_logged_in = False
-    return otps
-
-
-def _notify_admins_evs_stopped(status=None):
-    try:
-        msg = ("\u26a0\ufe0f <b>EVS SMS poller stopped</b>\n"
-               f"Auth failure{'' if not status else f' (HTTP {status})'} - credentials were rejected.\n"
-               "Update them from Admin Panel > EVS Panel.")
-        for admin_id in get_all_admins():
-            try:
-                bot.send_message(admin_id, msg, parse_mode="HTML")
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-
-def evs_format_otp_message(sms):
-    """Group message for an EVS record (shared canonical format)."""
-    return build_group_message(sms)
-
-
-def evs_monitor_tick():
-    """One EVS monitor tick: fetch new SMS records and push through process_otp."""
-    cfg = _evs_cfg()
-    if not cfg.get("enabled"):
-        return
-    if not cfg.get("username") or not cfg.get("password"):
-        return
-    otps = evs_fetch_otps(cfg)
-    if not otps:
-        return
-    for sms in otps:
-        sms["_formatter"] = evs_format_otp_message
-        process_otp(sms, "EVS")
-
-
-def evs_monitor_tick_loop():
-    """Background loop running evs_monitor_tick every 15 seconds."""
-    logger.info("[EVS MONITOR] Background thread started (15s)")
-    consecutive_failures = 0
-    _evs_blocked_until = 0  # timestamp when blocked EVS should resume
-    _consecutive_blocks = 0  # track repeated blocks for exponential backoff
-    while True:
-        try:
-            # If panel blocked access, wait with backoff
-            if _evs_blocked_until > 0:
-                remaining = _evs_blocked_until - time.time()
-                if remaining > 0:
-                    time.sleep(min(remaining, 60))
-                    continue
-                else:
-                    logger.info("[EVS MONITOR] Backoff expired, retrying EVS...")
-                    _evs_blocked_until = 0
-
-            # Skip if EVS config is not enabled
-            cfg = _evs_cfg()
-            if not cfg.get("enabled") or not cfg.get("username"):
-                time.sleep(60)
-                continue
-
-            # Check if panel was blocked
-            global _evs_blocked
-            evs_monitor_tick()
-
-            if _evs_blocked:
-                _consecutive_blocks += 1
-                _evs_blocked = False  # reset for next check
-                backoff = min(600 * (2 ** (_consecutive_blocks - 1)), 3600)
-                _evs_blocked_until = time.time() + backoff
-                logger.warning(f"[EVS MONITOR] Panel blocked - backing off {backoff//60}min (#{_consecutive_blocks})")
-                time.sleep(backoff)
-                continue
-
-            _consecutive_blocks = 0
-            consecutive_failures = 0
-
-        except Exception as e:
-            consecutive_failures += 1
-            logger.error(f"[EVS MONITOR ERROR] {e}")
-            if consecutive_failures >= 20:
-                logger.warning("[EVS MONITOR] Too many consecutive failures, backing off for 5 minutes")
-                time.sleep(300)
-                consecutive_failures = 0
-                continue
-        time.sleep(15)
-
-
-# ==================================================================
-# ==================== NUMBER PANEL (tempnumbers.net) ==============
-# ==================================================================
-NUMBERPANEL_DEFAULT_CONFIG = {
-    # API panel: token in the query string, no username/password login.
-    # The token is supplied by an admin from the Number Panel menu.
-    "api_url": "http://147.135.212.197/crapi/st/viewstats",
-    "api_token": "",
-    "records": 10,
-    "login_type": "api",
-    "enabled": True,
-    "poll_interval": 15,
-}
-
-_np_session = requests.Session()
-_np_session.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-})
-_np_last_hashes = set()
-_np_primed = False
-
-
-def _np_token():
-    """Return the admin-supplied API token ('' if not set yet)."""
-    try:
-        return (get_setting("np_api_token") or "").strip()
-    except Exception:
-        return ""
-
-
-def _np_cfg():
-    """Return merged Number Panel API config (admin overrides + defaults)."""
-    cfg = dict(NUMBERPANEL_DEFAULT_CONFIG)
-    cfg["api_token"] = _np_token()
-    try:
-        api_url = get_setting("np_api_url")
-    except Exception:
-        api_url = None
-    if api_url:
-        cfg["api_url"] = api_url.strip().rstrip("/")
-    try:
-        cfg["enabled"] = get_setting("np_enabled") != "0"
-    except Exception:
-        cfg["enabled"] = NUMBERPANEL_DEFAULT_CONFIG["enabled"]
-    return cfg
-
-
-def _np_enabled():
-    return _np_cfg().get("enabled", True)
-
-
-
-_np_api_failures = 0  # consecutive API failures for backoff
-
-
-def np_api_validate(panel_cfg=None):
-    """Validate the admin-supplied API token with a minimal request."""
-    cfg = panel_cfg or _np_cfg()
-    token = cfg.get("api_token", "")
-    if not token:
-        logger.warning("[NUMPANEL] No API token set - add it from Admin > Number Panel.")
-        return False
-    api_url = cfg.get("api_url", NUMBERPANEL_DEFAULT_CONFIG["api_url"])
-    try:
-        _np_session.headers.update({
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json, text/plain, */*; q=0.01",
-            "Referer": api_url.rsplit("/", 1)[0],
-        })
-        resp = _np_session.get(api_url, params={"token": token, "records": 1}, timeout=30)
-    except requests.RequestException as e:
-        logger.error(f"[NUMPANEL] API token check error: {e}")
-        return False
-    if resp.status_code in (401, 403):
-        logger.error(f"[NUMPANEL] API token rejected ({resp.status_code}).")
-        return False
-    if resp.status_code != 200:
-        logger.error(f"[NUMPANEL] API token check failed ({resp.status_code}): {(resp.text or '')[:120]}")
-        return False
-    logger.info("[NUMPANEL] API token OK")
-    return True
-
-
-def _np_api_records(cfg):
-    """GET the API endpoint and return the raw record list ([] on soft failure)."""
-    global _np_api_failures
-    token = cfg.get("api_token", "")
-    api_url = cfg.get("api_url", NUMBERPANEL_DEFAULT_CONFIG["api_url"])
-    records_n = cfg.get("records", 10)
-    try:
-        _np_session.headers.update({
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json, text/plain, */*; q=0.01",
-            "Referer": api_url.rsplit("/", 1)[0],
-        })
-        resp = _np_session.get(api_url, params={"token": token, "records": records_n}, timeout=30)
-    except requests.RequestException as e:
-        _np_api_failures += 1
-        logger.error(f"[NUMPANEL] API fetch error: {e}")
-        return None
-    if resp.status_code in (401, 403):
-        _np_api_failures += 1
-        logger.error(f"[NUMPANEL] API auth failed ({resp.status_code}) - token may be wrong or expired.")
-        return None
-    if resp.status_code != 200:
-        logger.warning(f"[NUMPANEL] API returned {resp.status_code}: {(resp.text or '')[:120]}")
-        return []
-    try:
-        data = resp.json()
-    except ValueError:
-        # Some deployments answer with newline-delimited text instead of JSON
-        logger.warning("[NUMPANEL] API non-JSON response - falling back to text parse")
-        return [ln for ln in (resp.text or "").splitlines() if ln.strip()]
-    if isinstance(data, dict):
-        for key in ("records", "data", "results", "otps", "sms", "viewstats"):
-            val = data.get(key)
-            if isinstance(val, list):
-                return val
-        return []
-    if isinstance(data, list):
-        return data
-    return []
-
-
-def _np_parse_record(raw):
-    """Normalise one API record into an sms dict, or None if it has no OTP."""
-    if raw is None:
-        return None
-    if isinstance(raw, dict):
-        text = str(raw.get("text") or raw.get("message") or raw.get("sms") or "")
-        number = str(raw.get("number") or raw.get("phone") or "")
-        service = str(raw.get("service") or "Unknown")
-        timestamp = str(raw.get("date") or raw.get("time") or raw.get("created") or "")
-        range_name = str(raw.get("range") or raw.get("country") or "")
-    elif isinstance(raw, list):
-        # CRAPI viewstats rows are 4 elements: [service, number, message, timestamp]
-        if len(raw) == 4:
-            service = str(raw[0] or "Unknown")
-            number = str(raw[1] or "")
-            text = str(raw[2] or "")
-            timestamp = str(raw[3] or "")
-            range_name = ""
-        elif len(raw) >= 6:
-            # DataTables footer/aggregator rows
-            if isinstance(raw[0], str) and (raw[0].startswith("$") or raw[0].strip() == "0"):
-                return None
-            timestamp = str(raw[0] or "")
-            range_name = str(raw[1] or "")
-            number = str(raw[2] or "")
-            service = str(raw[3] or "Unknown")
-            text = str(raw[5] or "")
-        else:
-            return None
-    else:
-        text = str(raw).strip()
-        number, service, timestamp, range_name = "", "Unknown", "", ""
-
-    if not text:
-        return None
-
-    number = re.sub(r"\D", "", number)
-    if len(number) < 7:
-        pm = re.search(r"(\+?\d{10,15})", text)
-        number = re.sub(r"\D", "", pm.group(1)) if pm else ""
-    if len(number) < 7:
-        return None
-
-    otp = _np_extract_otp(text)
-    if not otp:
-        return None
-    return {
-        "otp": otp,
-        "service": service,
-        "full_text": text[:500],
-        "timestamp": timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "range": range_name,
-        "number": number,
-    }
-
-
-def _np_extract_otp(full_text):
-    """Extract an OTP code from an SMS body. Alphanumeric supported."""
-    if not full_text:
-        return ""
-    # Stage 1: marker + colon + code
-    m = re.search(r"(?:confirmation code|one-time password|verification code|code|otp|pin|passcode|password)[^:]*:\s*([A-Za-z0-9]{4,8})", full_text, re.I)
-    if m:
-        return m.group(1)
-    # Stage 2: marker + filler + code
-    m = re.search(r"(?:code|otp|pin|passcode)\s+(?:is|to log in to|with anyone|for)[^A-Za-z0-9]*([A-Za-z0-9]{4,8})", full_text, re.I)
-    if m:
-        return m.group(1)
-    # Stage 3: numeric fallback
-    m = re.search(r"\b(\d{4,6})\b", full_text)
-    if m:
-        return m.group(1)
-    return ""
-
-
-def np_fetch_otps(panel_cfg=None):
-    """Fetch OTPs from the Number Panel API (token auth, no session login)."""
-    global _np_last_hashes, _np_primed, _np_api_failures
-    cfg = panel_cfg or _np_cfg()
-    if not cfg.get("api_token"):
-        return []
-
-    records = _np_api_records(cfg)
-    if records is None:
-        return []
-    if not records:
-        _np_api_failures = 0
-        return []
-
-    sms_list = []
-    for raw in records:
-        rec = _np_parse_record(raw)
-        if not rec:
-            continue
-        h = hashlib.md5(f"{rec['number']}|{rec['otp']}".encode()).hexdigest()
-        if h in _np_last_hashes:
-            continue
-        _np_last_hashes.add(h)
-        if _np_primed:
-            sms_list.append(rec)
-
-    if not _np_primed:
-        logger.info(f"[NUMPANEL] Priming complete - existing {len(_np_last_hashes)} message(s) marked as seen")
-        _np_primed = True
-        return []
-
-    _np_api_failures = 0
-    if sms_list:
-        logger.info(f"[NUMPANEL] Found {len(sms_list)} new OTPs")
-    return sms_list
-
-
-def np_format_otp_message(sms):
-    """Group message for a Number Panel record (shared canonical format)."""
-    return build_group_message(sms)
-
-
-def np_monitor_tick():
-    """Single tick: load config, fetch OTPs, route each through process_otp."""
-    try:
-        np_cfg = _np_cfg()
-        if not np_cfg.get("enabled", True):
-            return
-        messages = np_fetch_otps(np_cfg)
-        if not messages:
-            return
-        if not isinstance(messages, list):
-            return
-        for sms in messages:
-            sms["_formatter"] = np_format_otp_message
-            process_otp(sms, "Number Panel")
-    except Exception as e:
-        logger.error(f"[NUMPANEL MONITOR] tick error: {e}", exc_info=True)
-
-
-def np_monitor_tick_loop():
-    """Background loop running np_monitor_tick every 15 seconds."""
-    logger.info("[NUMPANEL MONITOR] Background started (15s)")
-    while True:
-        try:
-            np_monitor_tick()
-        except Exception as e:
-            logger.error(f"[NUMPANEL MONITOR] loop error: {e}", exc_info=True)
-        # When login is failing, slow down the loop to reduce log spam
-        sleep_time = 60 if _np_api_failures >= 5 else 15
-        time.sleep(sleep_time)
-
-
-def show_np_panel_menu(chat_id, message_id=None):
-    """Admin menu for Number Panel."""
-    cfg = _np_cfg()
-    enabled = cfg.get("enabled", True)
-    token = cfg.get("api_token", "")
-    status = "\U0001f7e2 ACTIVE" if enabled else "\U0001f534 DISABLED"
-    token_status = "\U0001f511 Set" if token else "\u274c Not set"
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(ibtn(f"\u26a1 {'DISABLE' if enabled else 'ENABLE'}", callback_data="np_toggle",
-                    style="danger" if enabled else "success"))
-    markup.add(ibtn("\U0001f511 SET API TOKEN", callback_data="np_set_token", style="primary"))
-    markup.add(ibtn("\U0001f9ea TEST CONNECTION", callback_data="np_test", style="success"),
-               ibtn("\U0001f519 BACK", callback_data="admin_panel", style="primary"))
-    text = (
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-        f"\U0001f4f1 <b>NUMBER PANEL (API)</b>\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\n"
-        f"\U0001f4ca <b>Status:</b> {status}\n"
-        f"\U0001f511 <b>API Token:</b> {token_status}\n"
-        f"\U0001f517 <b>Endpoint:</b> <code>{html_mod.escape(str(cfg.get('api_url', 'Not set')))}</code>\n"
-        f"\u23f1 <b>Poll Interval:</b> {cfg.get('poll_interval', 15)}s\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501"
-    )
-    if message_id:
-        try:
-            _safe_edit_message_text(text, chat_id=chat_id, message_id=message_id, parse_mode="HTML", reply_markup=markup)
-            return
-        except Exception:
-            pass
-    _safe_send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-
-
-# ==========================================================
-# === ADDED: NUMBER PANEL API (CRAPI viewstats) MONITOR ===
-# ==========================================================
-# Defaults are hardcoded fallbacks; any admin-set value overrides them.
-NUMBERAPI_DEFAULT_CONFIG = {
-    "enabled": True,
-    "base_url": "http://147.135.212.197/crapi/st",
-    "token": "SVVXRUhBUzRKZ49VfoOHgYJfdYRKhIxrXI52SUlmiWBrj5BlRIVgfA==",
-    "records": 10,
-    "poll_interval": 15,
-}
-
-_numberapi_session = requests.Session()
-_numberapi_session.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "Accept": "application/json, text/plain, */*; q=0.01",
-})
-_numberapi_last_hashes = set()
-_numberapi_primed = False
-_numberapi_disabled_by_auth = False  # set when the API rejects the token
-
-
-def _extract_country_scraped(range_name="", number=""):
-    """Best-effort country name from a range string or phone number."""
-    if range_name:
-        first = str(range_name).split()[0] if str(range_name).split() else ""
-        if first and not first.isdigit():
-            return first.title()
-    try:
-        cname, _iso, _ = get_country_info(number)
-        if cname and cname != "Unknown":
-            return cname
-    except Exception:
-        pass
-    return "Unknown"
-
-
-def _extract_phone_scraped(*candidates):
-    """First plausible phone number (>=7 digits) among the candidates."""
-    for c in candidates:
-        if c is None:
-            continue
-        digits = re.sub(r"\D", "", str(c))
-        if len(digits) >= 7:
-            return digits
-    return ""
-
-
-def _extract_otp_scraped(text):
-    """OTP from an SMS body: colon marker, filler marker, then numeric fallback."""
-    if not text:
-        return ""
-    m = re.search(r"(?:confirmation code|one-time password|verification code|code|otp|pin|passcode)[^:]*:\s*([A-Za-z0-9]{4,8})", text, re.I)
-    if m:
-        return m.group(1)
-    m = re.search(r"(?:code|otp|pin|passcode)\s+(?:is|to log in to|with anyone|for)[^A-Za-z0-9]*([A-Za-z0-9]{4,8})", text, re.I)
-    if m:
-        return m.group(1)
-    m = re.search(r"\b(\d{4,6})\b", text)
-    if m:
-        return m.group(1)
-    return ""
-
-
-def _numberapi_cfg():
-    """Merged Number API config: admin settings override the hardcoded defaults."""
-    cfg = dict(NUMBERAPI_DEFAULT_CONFIG)
-    try:
-        enabled = get_setting("numberapi_enabled")
-        if enabled == "0":
-            cfg["enabled"] = False
-        elif enabled == "1":
-            cfg["enabled"] = True
-    except Exception:
-        pass
-    for key, setting_key in (
-        ("base_url", "numberapi_base_url"),
-        ("token", "numberapi_token"),
-        ("records", "numberapi_records"),
-    ):
-        try:
-            val = get_setting(setting_key)
-        except Exception:
-            val = None
-        if not val:
-            continue
-        val = str(val).strip()
-        if key == "records":
-            try:
-                cfg["records"] = max(1, int(val))
-            except (TypeError, ValueError):
-                pass
-        else:
-            cfg[key] = val
-    return cfg
-
-
-def _notify_admins_numberapi(status=None):
-    """Tell admins the Number API token was rejected so they can fix it."""
-    try:
-        msg = ("\u26a0\ufe0f <b>Number Panel API stopped</b>\n"
-               f"Auth failure{'' if not status else f' (HTTP {status})'} - the API token was rejected.\n"
-               "Update it from Admin Panel > NUMBER API.")
-        for admin_id in get_all_admins():
-            try:
-                bot.send_message(admin_id, msg, parse_mode="HTML")
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-
-def _numberapi_records(payload):
-    """Pull the record list out of a list/dict response."""
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        for key in ("data", "records", "messages", "result"):
-            val = payload.get(key)
-            if isinstance(val, list):
-                return val
-        return []
-    return []
-
-
-def numberapi_fetch_otps(panel_cfg=None):
-    """Fetch and normalise OTPs from the Number Panel CRAPI viewstats endpoint."""
-    global _numberapi_primed
-    cfg = panel_cfg or _numberapi_cfg()
-    token = cfg.get("token", "")
-    if not token:
-        return []
-    base = str(cfg.get("base_url", "")).rstrip("/")
-    url = f"{base}/viewstats"
-    try:
-        _numberapi_session.headers.update({
-            "X-Requested-With": "XMLHttpRequest",
-            "Referer": base,
-        })
-        resp = _numberapi_session.get(
-            url, params={"token": token, "records": cfg.get("records", 10)}, timeout=30)
-    except requests.RequestException as e:
-        logger.error(f"[NUMBERAPI] fetch error: {e}")
-        return []
-
-    if resp.status_code in (401, 403):
-        logger.error(f"[NUMBERAPI] auth failed ({resp.status_code}) - token rejected.")
-        _notify_admins_numberapi(resp.status_code)
-        # Back off hard so we stop hammering a rejected token.
-        time.sleep(300)
-        return []
-    if resp.status_code != 200:
-        logger.warning(f"[NUMBERAPI] HTTP {resp.status_code}: {(resp.text or '')[:120]}")
-        return []
-
-    try:
-        payload = resp.json()
-    except ValueError:
-        logger.warning("[NUMBERAPI] non-JSON response")
-        return []
-
-    records = _numberapi_records(payload)
-    if not records:
-        return []
-
-    out = []
-    for rec in records:
-        try:
-            if isinstance(rec, dict):
-                full_text = str(rec.get("message") or rec.get("sms") or rec.get("text")
-                                or rec.get("body") or rec.get("content") or "")
-                number = _extract_phone_scraped(
-                    rec.get("num"), rec.get("number"), rec.get("phone"),
-                    rec.get("msisdn"), rec.get("recipient"))
-                service = str(rec.get("cli") or rec.get("service") or rec.get("sender")
-                              or rec.get("app") or rec.get("originator") or "Unknown")
-                otp = str(rec.get("otp") or rec.get("code") or rec.get("sms_code")
-                          or rec.get("verification_code") or "")
-                timestamp = str(rec.get("time") or rec.get("date") or rec.get("timestamp")
-                                or rec.get("created_at") or "")
-                range_name = str(rec.get("country") or rec.get("range") or "")
-            elif isinstance(rec, list):
-                # CRAPI viewstats returns 4-element rows:
-                #   [service, number, message, timestamp]
-                # Older SMSCDRStats panels use 6-element DataTables rows:
-                #   [timestamp, range, number, service, cost, text]
-                if len(rec) == 4:
-                    service = str(rec[0] or "Unknown")
-                    number = _extract_phone_scraped(rec[1])
-                    full_text = str(rec[2] or "")
-                    timestamp = str(rec[3] or "")
-                    otp, range_name = "", ""
-                elif len(rec) >= 6:
-                    if isinstance(rec[0], str) and (rec[0].startswith("$") or rec[0].strip() == "0"):
-                        continue
-                    timestamp, range_name = str(rec[0] or ""), str(rec[1] or "")
-                    number = _extract_phone_scraped(rec[2])
-                    service, otp = str(rec[3] or "Unknown"), ""
-                    full_text = str(rec[5] or "")
-                else:
-                    continue
-            else:
-                full_text, number, service, otp, timestamp, range_name = (
-                    str(rec).strip(), "", "Unknown", "", "", "")
-
-            if not full_text:
-                continue
-
-            # Phone-hijack guard: credential text must never become the number.
-            if number and re.search(r"(?:username|password|pass|user)\s*:", full_text, re.I):
-                if re.search(r"(?:username|password|pass|user)\s*:", str(number), re.I):
-                    number = ""
-
-            if not number:
-                number = _extract_phone_scraped(full_text)
-            if not otp:
-                otp = _extract_otp_scraped(full_text)
-            if not range_name:
-                range_name = _extract_country_scraped("", number)
-
-            # Dedup: by number+otp when we have a code, else by message content.
-            digits = re.sub(r"\D", "", str(number))
-            if otp:
-                h = hashlib.md5(f"{digits}{otp}".encode()).hexdigest()
-            else:
-                h = hashlib.md5(
-                    "TXT|{}|{}|{}".format(digits, service, re.sub(r"\s+", " ", full_text).strip()).encode()
-                ).hexdigest()
-            if h in _numberapi_last_hashes:
-                continue
-            _numberapi_last_hashes.add(h)
-
-            if _numberapi_primed:
-                out.append({
-                    "otp": otp or "",
-                    "service": service,
-                    "full_text": full_text[:500],
-                    "timestamp": timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "range": range_name,
-                    "number": digits or "N/A",
-                })
-        except Exception as e:
-            logger.error(f"[NUMBERAPI] record parse error: {e}")
-            continue
-
-    if not _numberapi_primed:
-        logger.info(f"[NUMBERAPI] Priming complete - {len(_numberapi_last_hashes)} existing message(s) marked as seen")
-        _numberapi_primed = True
-        return []
-
-    if out:
-        logger.info(f"[NUMBERAPI] Found {len(out)} new OTPs")
-    return out
-
-
-def numberapi_format_otp_message(sms):
-    """Group message for a Number API record (shared canonical format)."""
-    return build_group_message(sms)
-
-
-def numberapi_monitor_tick():
-    """One tick: fetch new OTPs and route each through the central processor."""
-    try:
-        cfg = _numberapi_cfg()
-        if not cfg.get("enabled", True):
-            return
-        if not cfg.get("token"):
-            return
-        messages = numberapi_fetch_otps(cfg)
-        if not messages:
-            return
-        for sms in messages:
-            sms["_formatter"] = numberapi_format_otp_message
-            process_otp(sms, "Number API")
-    except Exception as e:
-        logger.error(f"[NUMBERAPI MONITOR] tick error: {e}", exc_info=True)
-
-
-def numberapi_monitor_tick_loop():
-    """Background loop running numberapi_monitor_tick every 15 seconds."""
-    logger.info("[NUMBERAPI MONITOR] Background started (15s)")
-    while True:
-        try:
-            numberapi_monitor_tick()
-        except Exception as e:
-            logger.error(f"[NUMBERAPI MONITOR] loop error: {e}", exc_info=True)
-        time.sleep(15)
-
-
-def show_numberapi_panel_menu(chat_id, message_id=None):
-    """Admin menu for the Number Panel API monitor."""
-    cfg = _numberapi_cfg()
-    enabled = cfg.get("enabled", True)
-    token = str(cfg.get("token", "") or "")
-    token_disp = (token[:8] + "..." + token[-4:]) if len(token) > 14 else (token or "Not set")
-    status = "\U0001f7e2 ACTIVE" if enabled else "\U0001f534 DISABLED"
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(ibtn(f"\u26a1 {'DISABLE' if enabled else 'ENABLE'}",
-                    callback_data="numberapi_toggle",
-                    style="danger" if enabled else "success"))
-    markup.add(ibtn("\U0001f517 SET CREDENTIALS", callback_data="numberapi_set_creds", style="primary"))
-    markup.add(ibtn("\U0001f9ea TEST CONNECTION", callback_data="numberapi_test", style="success"),
-               ibtn("\U0001f519 BACK", callback_data="admin_panel", style="primary", icon="back"))
-    text = (
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-        f"\U0001f4e9 <b>NUMBER API</b>\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\n"
-        f"\U0001f4ca <b>Status:</b> {status}\n"
-        f"\U0001f511 <b>Token:</b> <code>{html_mod.escape(token_disp)}</code>\n"
-        f"\U0001f517 <b>Base URL:</b> <code>{html_mod.escape(str(cfg.get('base_url', '')))}</code>\n"
-        f"\U0001f4c4 <b>Records:</b> {cfg.get('records', 10)}\n"
-        f"\u23f1 <b>Poll Interval:</b> {cfg.get('poll_interval', 15)}s\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501"
-    )
-    if message_id:
-        try:
-            _safe_edit_message_text(text, chat_id=chat_id, message_id=message_id,
-                                    parse_mode="HTML", reply_markup=markup)
-            return
-        except Exception:
-            pass
-    _safe_send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-
-
-# ============ EVS / MYSMS ADMIN PANEL MENUS ============
-def show_evs_panel_menu(chat_id, message_id=None):
-    cfg = _evs_cfg()
-    enabled = cfg.get("enabled", False)
-    username = cfg.get("username", "")
-    status = "\U0001f7e2 ACTIVE" if enabled else "\U0001f534 DISABLED"
-    user_status = f"\U0001f464 {username}" if username else "\u274c Not set"
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(ibtn(f"\u26a1 {'DISABLE' if enabled else 'ENABLE'}", callback_data="evs_toggle",
-                    style="danger" if enabled else "success"))
-    markup.add(ibtn("\U0001f464 SET CREDENTIALS", callback_data="evs_set_creds", style="primary"))
-    markup.add(ibtn("\U0001f9ea TEST CONNECTION", callback_data="evs_test", style="success"),
-               ibtn("\U0001f519 BACK", callback_data="admin_panel", style="primary"))
-    text = (
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-        f"\u26a1 <b>EVS SMS PANEL</b>\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\n"
-        f"\U0001f4ca <b>Status:</b> {status}\n"
-        f"\U0001f464 <b>Credentials:</b> {user_status}\n"
-        f"\U0001f517 <b>Panel:</b> <code>{html_mod.escape(str(cfg.get('panel_url', 'Not set')))}</code>\n"
-        f"\u23f1 <b>Poll Interval:</b> {cfg.get('poll_interval', 15)}s\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501"
-    )
-    if message_id:
-        try:
-            _safe_edit_message_text(text, chat_id=chat_id, message_id=message_id, parse_mode="HTML", reply_markup=markup)
-            return
-        except Exception:
-            pass
-    _safe_send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-
-
-def show_mysms_panel_menu(chat_id, message_id=None):
-    enabled = _mysms_enabled()
-    _u, _p = _mysms_creds()
-    status = "\U0001f7e2 ACTIVE" if enabled else "\U0001f534 DISABLED"
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(ibtn(f"\U0001f4e9 {'DISABLE' if enabled else 'ENABLE'}", callback_data="mysms_toggle",
-                    style="danger" if enabled else "success"))
-    markup.add(ibtn("\U0001f464 SET CREDENTIALS", callback_data="mysms_set_creds", style="primary"))
-    markup.add(ibtn("\U0001f9ea TEST CONNECTION", callback_data="mysms_test", style="success"),
-               ibtn("\U0001f519 BACK", callback_data="admin_panel", style="primary"))
-    text = (
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-        f"\U0001f4e9 <b>MYSMS PORTAL</b>\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\n"
-        f"\U0001f4ca <b>Status:</b> {status}\n"
-        f"\U0001f464 <b>Credentials:</b> \U0001f464 {_u}\n"
-        f"\U0001f517 <b>Panel:</b> <code>{html_mod.escape(MYSMSPORTAL_BASE_URL)}</code>\n"
-        f"\u23f1 <b>Poll Interval:</b> 15s\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501"
-    )
-    if message_id:
-        try:
-            _safe_edit_message_text(text, chat_id=chat_id, message_id=message_id, parse_mode="HTML", reply_markup=markup)
-            return
-        except Exception:
-            pass
-    _safe_send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-
-
-def _evs_mysms_callbacks(call, data, chat_id, msg_id):
-    """Handle evs_* / mysms_* admin callbacks. Returns True when handled."""
-    if data == "evs_toggle":
-        cur = get_setting("evs_enabled")
-        set_setting("evs_enabled", "0" if (cur != "0") else "1")
-        bot.answer_callback_query(call.id, f"EVS {'DISABLED' if cur != '0' else 'ENABLED'}", show_alert=True)
-        show_evs_panel_menu(chat_id, msg_id)
-        return True
-    if data == "evs_set_creds":
-        set_state(chat_id, "evs_username")
-        markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("Cancel", callback_data="evs_menu", style="danger", icon="back"))
-        bot.edit_message_text("Send the EVS username:", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
-        return True
-    if data == "evs_test":
-        bot.answer_callback_query(call.id, "\U0001f9ea Testing EVS connection...")
-        def _evs_test_worker():
-            ok = evs_login(_evs_cfg())
-            try:
-                bot.send_message(chat_id, "\u2705 <b>EVS login successful!</b>" if ok else "\u274c <b>EVS login FAILED</b> - check credentials.", parse_mode="HTML")
-            except Exception:
-                pass
-        threading.Thread(target=_evs_test_worker, daemon=True).start()
-        return True
-    if data == "evs_menu":
-        show_evs_panel_menu(chat_id, msg_id)
-        return True
-    if data == "mysms_toggle":
-        cur = get_setting("mysms_enabled")
-        set_setting("mysms_enabled", "0" if (cur != "0") else "1")
-        bot.answer_callback_query(call.id, f"MySmsPortal {'DISABLED' if cur != '0' else 'ENABLED'}", show_alert=True)
-        show_mysms_panel_menu(chat_id, msg_id)
-        return True
-    if data == "mysms_set_creds":
-        set_state(chat_id, "mysms_username")
-        markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("Cancel", callback_data="mysms_menu", style="danger", icon="back"))
-        bot.edit_message_text("Send the MySmsPortal username:", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
-        return True
-    if data == "mysms_test":
-        bot.answer_callback_query(call.id, "\U0001f9ea Testing MySmsPortal connection...")
-        def _mysms_test_worker():
-            ok = mysmsportal_login(requests.Session(), force=True)
-            try:
-                bot.send_message(chat_id, "\u2705 <b>MySmsPortal login successful!</b>" if ok else "\u274c <b>MySmsPortal login FAILED</b> - check credentials.", parse_mode="HTML")
-            except Exception:
-                pass
-        threading.Thread(target=_mysms_test_worker, daemon=True).start()
-        return True
-    if data == "mysms_menu":
-        show_mysms_panel_menu(chat_id, msg_id)
-        return True
-    # --- Number Panel callbacks ---
-    if data == "np_toggle":
-        cur = get_setting("np_enabled")
-        set_setting("np_enabled", "0" if (cur != "0") else "1")
-        bot.answer_callback_query(call.id, f"Number Panel {'DISABLED' if cur != '0' else 'ENABLED'}", show_alert=True)
-        show_np_panel_menu(chat_id, msg_id)
-        return True
-    if data == "np_set_token":
-        set_state(chat_id, {"np_step": "token"})
-        markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("Cancel", callback_data="np_menu", style="danger", icon="back"))
-        bot.edit_message_text("\U0001f511 Send the Number Panel API token:", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
-        return True
-    if data == "np_test":
-        bot.answer_callback_query(call.id, "\U0001f9ea Testing Number Panel API...")
-        def _np_test_worker():
-            ok = np_api_validate(_np_cfg())
-            try:
-                bot.send_message(chat_id, "\u2705 <b>Number Panel API token OK!</b>" if ok else "\u274c <b>Number Panel API test FAILED</b> - check the token/endpoint.", parse_mode="HTML")
-            except Exception:
-                pass
-        threading.Thread(target=_np_test_worker, daemon=True).start()
-        return True
-    if data == "np_menu":
-        show_np_panel_menu(chat_id, msg_id)
-        return True
-    # --- Number Panel API (CRAPI viewstats) callbacks ---
-    if data in ("admin_numberapi_panel", "numberapi_menu"):
-        show_numberapi_panel_menu(chat_id, msg_id)
-        return True
-    if data == "numberapi_toggle":
-        cur = get_setting("numberapi_enabled")
-        set_setting("numberapi_enabled", "0" if (cur or "1") != "0" else "1")
-        bot.answer_callback_query(
-            call.id,
-            f"Number API {'DISABLED' if (cur or '1') != '0' else 'ENABLED'}",
-            show_alert=True)
-        show_numberapi_panel_menu(chat_id, msg_id)
-        return True
-    if data == "numberapi_set_creds":
-        set_state(chat_id, {"numberapi_step": "base_url"})
-        markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("Cancel", callback_data="numberapi_menu", style="danger", icon="back"))
-        bot.edit_message_text("\U0001f517 Send the Number API base URL (or send SKIP to keep the default):",
-                              chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
-        return True
-    if data == "numberapi_test":
-        bot.answer_callback_query(call.id, "\U0001f9ea Testing Number API...")
-        def _numberapi_test_worker():
-            try:
-                recs = numberapi_fetch_otps(_numberapi_cfg())
-                if recs is None:
-                    count = 0
-                else:
-                    count = len(recs)
-                bot.send_message(
-                    chat_id,
-                    "\u2705 <b>Number API reachable</b> - " + str(count) + " new record(s) on this check."
-                    if count else
-                    "\u2705 <b>Number API reachable</b> - no new records (token accepted).",
-                    parse_mode="HTML")
-            except Exception as e:
-                try:
-                    bot.send_message(chat_id, "\u274c <b>Number API test error:</b> " + html_mod.escape(str(e)[:150]),
-                                     parse_mode="HTML")
-                except Exception:
-                    pass
-        threading.Thread(target=_numberapi_test_worker, daemon=True).start()
-        return True
-    return False
-
-
-
 
 def cleanup_old_seen_otps(days=7):
     """Remove seen_otps entries older than N days to keep table small."""
@@ -2446,7 +1466,168 @@ def is_admin(user_id):
     c.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,))
     row = c.fetchone()
     conn.close()
-    return row is not None
+    if row is not None:
+        return True
+    # Fall back to a live temporary-admin grant (e.g. via /lolmah)
+    return get_temp_admin_until(user_id) is not None
+
+# ---- Temporary admin access (/lolmah) ----
+LOLMAH_DURATION = int(os.environ.get("LOLMAH_MINUTES", "5")) * 60
+
+def _lolmah_key():
+    """Owner-set secret. When set, /lolmah must be sent as `/lolmah <key>`."""
+    return (os.environ.get("LOLMAH_KEY") or get_setting("lolmah_key") or "").strip()
+
+def get_temp_admin_until(user_id):
+    """Return expiry timestamp for a live temp-admin grant, else None."""
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        c = conn.cursor()
+        c.execute("SELECT expires_at FROM temp_admins WHERE user_id=?", (user_id,))
+        row = c.fetchone()
+        conn.close()
+        if not row:
+            return None
+        expires = float(row[0] or 0)
+        if expires <= time.time():
+            revoke_temp_admin(user_id)
+            return None
+        return expires
+    except Exception:
+        return None
+
+def grant_temp_admin(user_id, seconds=LOLMAH_DURATION):
+    with _db_lock:
+        conn = _get_conn()
+        c = conn.cursor()
+        c.execute(
+            "REPLACE INTO temp_admins (user_id, expires_at, granted_at) VALUES (?, ?, ?)",
+            (user_id, time.time() + seconds, time.time()),
+        )
+        conn.commit()
+        conn.close()
+    return time.time() + seconds
+
+def revoke_temp_admin(user_id):
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            c = conn.cursor()
+            c.execute("DELETE FROM temp_admins WHERE user_id=?", (user_id,))
+            conn.commit()
+            conn.close()
+    except Exception:
+        pass
+
+def purge_expired_temp_admins():
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            c = conn.cursor()
+            c.execute("DELETE FROM temp_admins WHERE expires_at <= ?", (time.time(),))
+            conn.commit()
+            conn.close()
+    except Exception:
+        pass
+
+def temp_admin_remaining(user_id):
+    expires = get_temp_admin_until(user_id)
+    if not expires:
+        return 0
+    return max(0, int(expires - time.time()))
+
+# ======================== DB BACKUP / RESTORE ========================
+BACKUP_DIR = os.path.join(PERSISTENT_DIR, "backups")
+os.makedirs(BACKUP_DIR, exist_ok=True)
+
+REQUIRED_DB_TABLES = ("users", "admins", "bot_settings")
+
+def db_stats():
+    """Row counts per table, for the admin overview."""
+    counts = {}
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        c = conn.cursor()
+        c.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        tables = [r[0] for r in c.fetchall()]
+        for t in tables:
+            try:
+                c.execute(f"SELECT COUNT(*) FROM `{t}`")
+                counts[t] = c.fetchone()[0]
+            except Exception:
+                counts[t] = -1
+        conn.close()
+    except Exception as e:
+        logger.error(f"db_stats error: {e}")
+    return counts
+
+def make_backup_copy(tag="pre_restore"):
+    """Snapshot the live DB to the backups dir. Returns path or None."""
+    try:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest = os.path.join(BACKUP_DIR, f"bot_{tag}_{stamp}.db")
+        with _db_lock:
+            src = sqlite3.connect(DB_PATH, timeout=30)
+            try:
+                dst = sqlite3.connect(dest)
+                src.backup(dst)          # consistent copy, safe with WAL
+                dst.close()
+            finally:
+                src.close()
+        logger.info(f"DB backup created: {dest}")
+        return dest
+    except Exception as e:
+        logger.error(f"Backup failed: {e}")
+        return None
+
+def validate_db_file(path):
+    """Ensure the uploaded file is a usable bot database. Returns (ok, info)."""
+    if not os.path.exists(path):
+        return False, "File not found"
+    try:
+        size = os.path.getsize(path)
+        if size < 512:
+            return False, f"File too small ({size} bytes) - not a valid database"
+    except Exception as e:
+        return False, f"Cannot read file: {e}"
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        c = conn.cursor()
+        c.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        tables = {r[0] for r in c.fetchall()}
+        conn.close()
+    except Exception as e:
+        return False, f"Not a valid SQLite database: {e}"
+    missing = [t for t in REQUIRED_DB_TABLES if t not in tables]
+    if missing:
+        return False, f"Missing required tables: {', '.join(missing)}"
+    return True, f"{len(tables)} tables, {size:,} bytes"
+
+def restore_db_from(upload_path):
+    """Replace the live DB with the uploaded one. Keeps a rollback copy."""
+    backup = make_backup_copy("pre_restore")
+    if not backup:
+        return False, "Could not create rollback backup - restore aborted"
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            conn.close()
+            # Drop WAL/SHM sidecars so the replacement is clean
+            for suffix in ("-wal", "-shm"):
+                side = DB_PATH + suffix
+                if os.path.exists(side):
+                    os.remove(side)
+            shutil.copyfile(upload_path, DB_PATH)
+        logger.info("DB restored from uploaded file")
+        return True, backup
+    except Exception as e:
+        logger.error(f"Restore failed: {e}")
+        # Roll back to the safety copy
+        try:
+            shutil.copyfile(backup, DB_PATH)
+        except Exception:
+            pass
+        return False, f"Restore failed and was rolled back: {e}"
 
 def add_admin(user_id):
     conn = sqlite3.connect(DB_PATH)
@@ -2673,52 +1854,80 @@ def get_otp_price():
     except (TypeError, ValueError):
         return 0.006
 
-def get_price_for_number(number):
+def _combo_number_match(target, cn):
+    """Rank a combo entry against an incoming number.
+
+    Returns (tier, length) where higher wins, or None when they differ.
+    tier 2 = same number once non-digits and leading zeros are ignored,
+    tier 1 = one is a country-code/zero-prefix of the other.
+    """
+    if not target or not cn:
+        return None
+    if target == cn:
+        return (2, len(cn))
+    t0, c0 = target.lstrip("0"), cn.lstrip("0")
+    if t0 and c0 and t0 == c0:
+        return (2, len(cn))
+    short, long_ = (cn, target) if len(cn) <= len(target) else (target, cn)
+    if len(short) < 7:
+        return None
+    if long_.endswith(short) or long_.startswith(short):
+        return (1, len(cn))
+    s0, l0 = short.lstrip("0"), long_.lstrip("0")
+    if len(s0) >= 7 and l0 and (l0.endswith(s0) or l0.startswith(s0)):
+        return (1, len(cn))
+    return None
+
+def get_price_for_number(number, app_hint=None):
     """Return the combo-specific price_per_otp for a number, or None if unset.
 
-    Matching is normalized on both sides (digits only) and suffix-tolerant,
-    the same rule _cell_holds uses for assignments: uploaded files often store
-    numbers without the country code (or with +/spaces), while the incoming
-    OTP number is the full international form — strict equality never matched,
-    so uploads silently fell back to the global default price.
+    The incoming number is normalised the same way combo entries are, so a
+    '+', spaces or a missing country code can't silently drop the custom price.
+    When a number appears in more than one combo, the row matching *app_hint*
+    wins, then the strongest number match, then the longest one.
     """
-    n_clean = clean_number(number)
-    if not n_clean:
+    if not number:
         return None
+    target = clean_number(number)
+    if not target:
+        return None
+    hint_l = str(app_hint or "").strip().lower()
     try:
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        c.execute("SELECT numbers, price_per_otp FROM combos")
-        for nums_json, price in c.fetchall():
-            try:
-                nums = json.loads(nums_json)
-            except Exception:
-                continue
-            matched = False
-            for n in nums:
-                p_clean = clean_number(n)
-                if not p_clean:
-                    continue
-                if p_clean == n_clean:
-                    matched = True
-                    break
-                # Suffix match (local vs international form) with a length
-                # guard so short codes can't false-match.
-                if min(len(p_clean), len(n_clean)) >= 7 and (
-                    p_clean.endswith(n_clean) or n_clean.endswith(p_clean)
-                ):
-                    matched = True
-                    break
-            if matched:
-                conn.close()
-                try:
-                    return float(price) if price is not None else None
-                except (TypeError, ValueError):
-                    return None
+        c.execute("SELECT numbers, app_name, price_per_otp FROM combos")
+        rows = c.fetchall()
         conn.close()
     except Exception as e:
         logger.debug(f"get_price_for_number error: {e}")
-    return None
+        return None
+
+    best = None  # (rank, price) — highest rank wins
+    for nums_json, row_app, price in rows:
+        try:
+            p = float(price)
+        except (TypeError, ValueError):
+            continue  # unset — keep looking for a row that does set it
+        try:
+            nums = json.loads(nums_json)
+        except Exception:
+            continue
+        app_match = bool(hint_l) and str(row_app or "").strip().lower() == hint_l
+        for n in nums:
+            tier = _combo_number_match(target, clean_number(n))
+            if tier is None:
+                continue
+            rank = (app_match, tier[0], tier[1])
+            if best is None or rank > best[0]:
+                best = (rank, p)
+    return best[1] if best else None
+
+def resolve_otp_price(number, app_hint=None):
+    """Price credited for one OTP on this number: combo-specific, else global."""
+    p = get_price_for_number(number, app_hint=app_hint)
+    if p is None:
+        p = get_otp_price()
+    return p
 
 def _split_assigned(cell):
     """Split an assigned_number cell into individual numbers (comma-separated multi-assign)."""
@@ -2992,16 +2201,42 @@ def get_available_numbers(country_code, combo_index=1, user_id=None):
     conn.close()
     return [num for num in all_numbers if _num_key(num) not in used_numbers]
 
-def log_otp(number, otp, full_message, assigned_to=None):
+def credit_unmatched_otp():
+    """Count an OTP that matched no user against the admin on the leaderboard.
+
+    Unowned traffic still proves the panels work, so it is credited to the
+    primary admin id and shown in the admin panel's OTP breakdown.
+    """
+    try:
+        admin_id = get_all_admins()[0] if get_all_admins() else ADMIN_ID
+    except Exception:
+        admin_id = ADMIN_ID
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            c = conn.cursor()
+            c.execute("INSERT INTO otp_counts (user_id, count) VALUES (?, 1) "
+                      "ON CONFLICT(user_id) DO UPDATE SET count = count + 1",
+                      (admin_id,))
+            conn.commit()
+            conn.close()
+    except Exception as e:
+        logger.warning(f"credit_unmatched_otp failed: {e}")
+
+def log_otp(number, otp, full_message, assigned_to=None, panel=None):
     service = detect_service(full_message)
     country_name, iso, _ = get_country_info(number)
     with _db_lock:
         conn = _get_conn()
         c = conn.cursor()
-        c.execute("INSERT INTO otp_logs (number, otp, full_message, timestamp, assigned_to, service, country) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                  (number, otp, full_message, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), assigned_to, service, country_name))
+        c.execute("INSERT INTO otp_logs (number, otp, full_message, timestamp, assigned_to, service, country, panel) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                  (number, otp, full_message, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), assigned_to, service, country_name, panel))
         conn.commit()
         conn.close()
+    # Traffic + unmatched accounting happen outside the insert lock.
+    log_traffic(service, country_name)
+    if not assigned_to:
+        credit_unmatched_otp()
 
 def get_otp_logs_for_number(number, limit=5):
     conn = sqlite3.connect(DB_PATH)
@@ -3019,6 +2254,96 @@ def get_total_otp_count():
     c = conn.cursor()
     c.execute("SELECT COUNT(*) FROM otp_logs")
     return c.fetchone()[0] or 0
+
+def log_traffic(app_name, country):
+    """Record one received OTP against its app+country for the Traffic screen.
+
+    The traffic_log row is keyed by 'app|country' and just counts upwards, so
+    the Traffic view can show per-app/per-country volume, each one's share of
+    all traffic, and a High/Medium/Low/Poor grade.
+    """
+    app = (str(app_name or "Unknown").strip() or "Unknown")
+    ctry = (str(country or "Unknown").strip() or "Unknown")
+    _prune_stale_traffic(_db_lock)
+    try:
+        with _db_lock:
+            conn = _get_conn()
+            c = conn.cursor()
+            c.execute("INSERT INTO traffic_log (app_name, country, count) VALUES (?, ?, 1) "
+                      "ON CONFLICT(app_name, country) DO UPDATE SET count = count + 1",
+                      (app, ctry))
+            conn.commit()
+            conn.close()
+    except Exception as e:
+        logger.warning(f"log_traffic failed: {e}")
+
+def _prune_stale_traffic(lock):
+    try:
+        with lock:
+            conn = _get_conn()
+            c = conn.cursor()
+            c.execute(
+                "DELETE FROM traffic_log WHERE timestamp < datetime(?, ?)",
+                (datetime.now().strftime("%Y-%m-%d %H:00:00"), "-24 hours"),
+            )
+            conn.commit()
+            conn.close()
+    except Exception as e:
+        logger.warning(f"_prune_stale_traffic failed: {e}")
+
+
+def get_traffic_rows(limit=25):
+    """Traffic rows with each entry's share of total traffic, newest-first."""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("SELECT app_name, country, count FROM traffic_log ORDER BY count DESC LIMIT ?", (limit,))
+        rows = c.fetchall()
+    except Exception:
+        rows = []
+    conn.close()
+    total = sum(r[2] or 0 for r in rows) or 0
+    out = []
+    for app, ctry, cnt in rows:
+        cnt = cnt or 0
+        pct = (cnt / total * 100.0) if total else 0.0
+        out.append((app, ctry, cnt, pct))
+    return out, total
+
+def traffic_grade(pct):
+    """Map a traffic share percentage to High / Medium / Low / Poor."""
+    try:
+        p = float(pct)
+    except (TypeError, ValueError):
+        return "Poor"
+    if p >= 35:
+        return "High"
+    if p >= 15:
+        return "Medium"
+    if p >= 5:
+        return "Low"
+    return "Poor"
+
+def grade_emoji(grade):
+    """Coloured marker for a traffic grade so it reads at a glance."""
+    return {
+        "High": "\U0001F7E2",    # green
+        "Medium": "\U0001F7E1",  # yellow
+        "Low": "\U0001F7E0",     # orange
+        "Poor": "\U0001F534",    # red
+    }.get(grade, "\u25CF")
+
+def get_unmatched_otp_count():
+    """OTPs that matched no user (credited to the admin on the leaderboard)."""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("SELECT COUNT(*) FROM otp_logs WHERE assigned_to IS NULL")
+        n = c.fetchone()[0] or 0
+    except Exception:
+        n = 0
+    conn.close()
+    return n
 
 def log_user_activity(user_id, action, details=""):
     try:
@@ -3194,6 +2519,15 @@ def get_ngn_amount(usd):
     except Exception:
         return 0.0
 
+def _wd_first(details, keys):
+    """First non-empty value among *keys* (withdrawal details are stored under
+    several alias names depending on the method that collected them)."""
+    for k in keys:
+        v = details.get(k)
+        if v not in (None, ""):
+            return str(v)
+    return ""
+
 def format_withdrawal_notification(user_id, amount, method, details, req_id):
     """Build the full withdrawal notification with user info + payment details."""
     u = get_user(user_id)
@@ -3202,32 +2536,37 @@ def format_withdrawal_notification(user_id, amount, method, details, req_id):
     tg_line = f"{html_mod.escape(tname)}" if tname else "N/A"
     if uname:
         tg_line += f" (@{html_mod.escape(uname)})"
-    # Account/phone field: each flow stores it under a different state key
-    # (Opay: withdraw_phone, UPI: withdraw_upi, Others: others_account),
-    # so check every variant — otherwise the Account No line never renders.
-    phone = html_mod.escape(str(
-        details.get("phone", "") or details.get("upi_id", "")
-        or details.get("withdraw_phone", "") or details.get("withdraw_upi", "")
-        or details.get("account_number", "") or details.get("others_account", "") or ""
-    ))
-    address = html_mod.escape(str(details.get("address", "") or details.get("withdraw_address", "") or ""))
-    full_name = html_mod.escape(str(
-        details.get("full_name", "") or details.get("withdraw_name", "")
-        or details.get("account_holder", "") or details.get("others_holder", "") or ""
-    ))
-    bank = str(details.get("bank_name", "") or details.get("others_bank", "") or "")
-    currency = str(details.get("currency", "") or details.get("others_currency", "") or "")
-    extras = details.get("extras", {})
+    details = details or {}
+    # Account numbers arrive under different keys per method (Opay phone,
+    # UPI id, bank account number, wallet address). Resolve every alias so
+    # the admin always SEES the account number instead of a blank/N/A.
+    phone = html_mod.escape(_wd_first(details, (
+        "phone", "account_number", "others_account", "withdraw_phone",
+        "number", "account")))
+    upi = html_mod.escape(_wd_first(details, ("upi_id", "withdraw_upi")))
+    address = html_mod.escape(_wd_first(details, (
+        "address", "withdraw_address", "wallet", "crypto_address")))
+    full_name = html_mod.escape(_wd_first(details, (
+        "full_name", "account_holder", "holder", "withdraw_name",
+        "others_holder")))
+    bank = html_mod.escape(_wd_first(details, ("bank_name", "others_bank", "bank")))
+    currency = html_mod.escape(_wd_first(details, ("currency", "others_currency")))
+    consumed = {"phone", "account_number", "others_account", "withdraw_phone",
+                "number", "account", "upi_id", "withdraw_upi", "address",
+                "withdraw_address", "wallet", "crypto_address", "full_name",
+                "account_holder", "holder", "withdraw_name", "others_holder",
+                "bank_name", "others_bank", "bank", "currency", "others_currency",
+                "extras"}
+    extras = details.get("extras", {}) if isinstance(details.get("extras", {}), dict) else {}
+    # Any detail key we did not already surface explicitly still gets shown so
+    # no account field is silently dropped from the admin's view.
+    leftover = {k: v for k, v in details.items()
+                if k not in consumed and v not in (None, "") and not isinstance(v, dict)}
+    if leftover:
+        extras = {**leftover, **extras}
     extras_str = ""
     if extras:
-        extras_str = "\n".join(f"{html_mod.escape(str(k).title())}: {html_mod.escape(str(v))}" for k, v in extras.items() if v)
-    extra_lines = []
-    if bank:
-        extra_lines.append(f"\U0001F3E6 <b>Bank:</b> {html_mod.escape(bank)}")
-    if currency:
-        extra_lines.append(f"\U0001F4B1 <b>Currency:</b> {html_mod.escape(currency)}")
-    if extra_lines:
-        extras_str = (extras_str + "\n" if extras_str else "") + "\n".join(extra_lines)
+        extras_str = "\n".join(f"{html_mod.escape(str(k).replace('_', ' ').title())}: {html_mod.escape(str(v))}" for k, v in extras.items() if v)
     rate = get_ngn_rate()
     ngn = get_ngn_amount(amount)
     msg = (
@@ -3243,8 +2582,14 @@ def format_withdrawal_notification(user_id, amount, method, details, req_id):
         f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
         f"\U0001F3E6 <b>Method:</b> {html_mod.escape(method.upper())}\n"
     )
+    if currency:
+        msg += f"\U0001F4B2 <b>Currency:</b> {currency}\n"
     if phone:
         msg += f"\U0001F4F1 <b>Account No:</b> <code>{phone}</code>\n"
+    if upi:
+        msg += f"\U0001F4F1 <b>UPI ID:</b> <code>{upi}</code>\n"
+    if bank:
+        msg += f"\U0001F3E6 <b>Bank:</b> {bank}\n"
     if address:
         msg += f"\U0001F4DD <b>Address:</b> <code>{address}</code>\n"
     if extras_str:
@@ -3361,7 +2706,19 @@ def get_dashboard_stats():
     active_assign = c.fetchone()[0] or 0
     c.execute("SELECT COUNT(*) FROM combos")
     combos = c.fetchone()[0] or 0
+    # Panel / unmatched breakdown for the detailed dashboard
+    try:
+        c.execute("SELECT COUNT(*) FROM otp_logs WHERE assigned_to IS NULL")
+        unmatched = c.fetchone()[0] or 0
+    except Exception:
+        unmatched = 0
+    try:
+        c.execute("SELECT COUNT(*) FROM otp_logs WHERE timestamp LIKE ?", (datetime.now().strftime("%Y-%m-%d") + '%',))
+        otps_today = c.fetchone()[0] or otps_today
+    except Exception:
+        pass
     conn.close()
+    panel_rows, _p_total = get_otp_panel_summary()
     return {
         'active_users_24h': active_users_24h,
         'total_users': total_users,
@@ -3369,8 +2726,77 @@ def get_dashboard_stats():
         'otps_today': otps_today,
         'banned_users': banned,
         'active_assignments': active_assign,
-        'total_combos': combos
+        'total_combos': combos,
+        'unmatched_otps': unmatched,
+        'panel_count': len(panel_rows),
+        'top_panel': (panel_rows[0][0] if panel_rows else None),
     }
+
+def get_otp_panel_summary():
+    """Group otp_logs by panel, newest activity first.
+
+    Returns (rows, total) where each row is
+    (panel, total, otps_today, first_ts, last_ts).
+    """
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    today = datetime.now().strftime("%Y-%m-%d")
+    try:
+        c.execute("""
+            SELECT COALESCE(NULLIF(panel, ''), 'IVASMS Live') AS p,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN timestamp LIKE ? THEN 1 ELSE 0 END) AS today,
+                   MIN(timestamp) AS first_ts,
+                   MAX(timestamp) AS last_ts
+            FROM otp_logs
+            GROUP BY p
+            ORDER BY total DESC
+        """, (today + '%',))
+        rows = c.fetchall()
+    except Exception:
+        rows = []
+    conn.close()
+    return rows, sum(r[1] or 0 for r in rows)
+
+def get_panel_day_detail(panel, limit=40):
+    """Per-day rollup for one panel: date, total, first and last OTP time."""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("""
+            SELECT substr(timestamp, 1, 10) AS day,
+                   COUNT(*) AS total,
+                   MIN(timestamp) AS first_ts,
+                   MAX(timestamp) AS last_ts
+            FROM otp_logs
+            WHERE COALESCE(NULLIF(panel, ''), 'IVASMS Live') = ?
+            GROUP BY day
+            ORDER BY day DESC
+            LIMIT 30
+        """, (panel,))
+        rows = c.fetchall()
+    except Exception:
+        rows = []
+    conn.close()
+    return rows
+
+def get_panel_recent_otps(panel, limit=15):
+    """Most recent OTP rows for one panel (time, number, service, country)."""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    try:
+        c.execute("""
+            SELECT timestamp, number, otp, service, country
+            FROM otp_logs
+            WHERE COALESCE(NULLIF(panel, ''), 'IVASMS Live') = ?
+            ORDER BY id DESC
+            LIMIT ?
+        """, (panel, limit))
+        rows = c.fetchall()
+    except Exception:
+        rows = []
+    conn.close()
+    return rows
 
 def get_uptime():
     delta = datetime.now() - BOT_START_TIME
@@ -3504,48 +2930,63 @@ _NAME_TO_ISO = {
     "KAZAKHSTAN": "KZ", "UZBEKISTAN": "UZ", "TURKMENISTAN": "TM",
     "TAJIKISTAN": "TJ", "KYRGYZSTAN": "KG", "MONGOLIA": "MN", "CHINA": "CN",
     "JAPAN": "JP", "TANZANIA": "TZ", "KAZAKHSTAN": "KZ", "KAZAKHSTAN": "KZ",
-    "UNKNOWN": "UN",
+    "EUROPE": "EU", "UNKNOWN": "UN",
 }
 
 
-def country_flag(value):
-    """Universal flag resolver: returns a flag emoji for a country name,
-    ISO-2 code, or dialing code. Works everywhere in the bot.
-    Always returns something usable (\U0001f30d as last resort)."""
+def resolve_country_iso(value):
+    """Resolve a country name, alias, ISO-2 code, dial code, or panel string
+    (e.g. "NIGERIA - Melbet sep17") to its ISO-2 code; None if unresolved."""
     if not value:
-        return "\U0001f30d"
+        return None
     v = str(value).strip()
     if not v:
-        return "\U0001f30d"
+        return None
     up = v.upper().strip()
     # 1) Name aliases first (covers UK, UAE, DRC, CONGO, USA/Canada, ...)
     iso = _NAME_TO_ISO.get(up)
     if iso and iso != "UN":
-        return flag_emoji_html(iso)
+        return iso
     # 2) ISO-2 code
     if len(v) == 2 and v.isalpha():
-        return flag_emoji_html(v.upper())
+        return v.upper()
     # 3) Exact COUNTRY_CODES country name
     for _cc, (_name, _iso2) in COUNTRY_CODES.items():
         if _name.upper() == up:
-            return flag_emoji_html(_iso2)
+            return _iso2
     # 4) Dialing code / phone number -- only when the input itself is numeric
     #    ("234", "+234", "2348099449578"), never digits scraped from text.
     stripped = v.lstrip('+')
     if stripped.isdigit():
         _cname, _iso2, _x = get_country_info(stripped)
         if _cname != "Unknown":
-            return flag_emoji_html(_iso2)
+            return _iso2
     # 5) Panel strings like "NIGERIA - Melbet sep17": first alpha word
     m = re.match(r'([A-Za-z]{3,})', up)
     if m:
         word = m.group(1)
         iso = _NAME_TO_ISO.get(word)
         if iso and iso != "UN":
-            return flag_emoji_html(iso)
+            return iso
         for _cc, (_name, _iso2) in COUNTRY_CODES.items():
             if _name.upper() == word:
-                return flag_emoji_html(_iso2)
+                return _iso2
+    return None
+
+
+def country_flag(value):
+    """Universal flag resolver: returns a premium flag emoji for a country
+    name, ISO-2 code, or dialing code. Always returns something usable
+    (\U0001f30d as last resort)."""
+    if not value:
+        return "\U0001f30d"
+    up = str(value).strip().upper()
+    # UK nations resolve to their own subdivision flag (premium emoji)
+    if up in ("ENGLAND", "SCOTLAND", "WALES"):
+        return pe(up.lower())
+    iso = resolve_country_iso(value)
+    if iso:
+        return flag_emoji_html(iso)
     return "\U0001f30d"
 
 
@@ -4393,7 +3834,7 @@ def _premium_rejected(err):
 _orig_send_message = bot.send_message
 def _safe_send_message(chat_id, text, *args, **kwargs):
     try:
-        return _orig_send_message(chat_id, text, *args, **kwargs)
+        return _orig_send_message(chat_id, _premiumize_arg(text, kwargs), *args, **kwargs)
     except Exception as e:
         if not _premium_rejected(e):
             raise
@@ -4407,7 +3848,7 @@ bot.send_message = _safe_send_message
 _orig_edit_message_text = bot.edit_message_text
 def _safe_edit_message_text(text, chat_id=None, message_id=None, *args, **kwargs):
     try:
-        return _orig_edit_message_text(text, chat_id=chat_id, message_id=message_id, *args, **kwargs)
+        return _orig_edit_message_text(_premiumize_arg(text, kwargs), chat_id=chat_id, message_id=message_id, *args, **kwargs)
     except Exception as e:
         if not _premium_rejected(e):
             raise
@@ -4417,6 +3858,51 @@ def _safe_edit_message_text(text, chat_id=None, message_id=None, *args, **kwargs
             cleaned["reply_markup"] = _strip_markup_icons(cleaned["reply_markup"])
         return _orig_edit_message_text(_strip_premium_text(text), chat_id=chat_id, message_id=message_id, *args, **cleaned)
 bot.edit_message_text = _safe_edit_message_text
+
+# reply_to is used all over the bot but was previously unguarded, so plain
+# emoji in those replies never became premium. telebot's reply_to forwards to
+# send_message, so wrapping it keeps behaviour explicit and safe either way.
+_orig_reply_to = bot.reply_to
+def _safe_reply_to(message, text=None, *args, **kwargs):
+    try:
+        return _orig_reply_to(message, _premiumize_arg(text, kwargs), *args, **kwargs)
+    except Exception as e:
+        if not _premium_rejected(e):
+            raise
+        logger.warning(f"Telegram rejected premium emoji on reply_to: {e}")
+        return _orig_reply_to(message, _strip_premium_text(text), *args, **kwargs)
+bot.reply_to = _safe_reply_to
+
+# Media senders: captions are passed as a keyword in this codebase, so upgrade
+# that keyword and fall back the same way if Telegram refuses the premium tag.
+def _wrap_caption_method(name):
+    orig = getattr(bot, name, None)
+    if orig is None:
+        return
+    def wrapper(*args, **kwargs):
+        if isinstance(kwargs.get("caption"), str):
+            kwargs["caption"] = _premiumize_arg(kwargs["caption"], kwargs)
+        try:
+            return orig(*args, **kwargs)
+        except Exception as e:
+            if not _premium_rejected(e):
+                raise
+            logger.warning(f"Telegram rejected premium emoji on {name}: {e}")
+            if isinstance(kwargs.get("caption"), str):
+                kwargs["caption"] = _strip_premium_text(kwargs["caption"])
+            return orig(*args, **kwargs)
+    setattr(bot, name, wrapper)
+
+for _m in ("send_photo", "send_video", "send_document", "send_voice",
+           "send_audio", "send_animation", "send_video_note",
+           "send_paid_media", "copy_message"):
+    _wrap_caption_method(_m)
+
+logger.info(
+    "Premium emoji: body-upgrade map=%s glyphs, named icons=%s, %s",
+    len(PREMIUM_BODY_IDS), len(PREMIUM_NAMED),
+    "enabled" if PREMIUM_EMOJI_OK else "disabled",
+)
 
 # =========================== BROADCAST STOCK UPDATE (placed after bot init) ===========================
 def broadcast_stock_update(country_code, app_name, number_count, numbers=None):
@@ -4500,13 +3986,11 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
     user_id = get_user_by_number(number)
     logger.info(f"IVASMS: get_user_by_number('{number}') => {user_id}")
     try:
-        log_otp(number, otp, sms, user_id)
+        log_otp(number, otp, sms, user_id, panel="IVASMS Live")
     except Exception as e:
         logger.error(f"log_otp failed: {e}")
     # Credit user per-OTP price (combo-specific price, else global default)
-    per_otp = get_price_for_number(number)
-    if per_otp is None:
-        per_otp = get_otp_price()
+    per_otp = resolve_otp_price(number, app_hint=service)
     new_balance = 0.0
     if user_id:
         try:
@@ -4516,14 +4000,12 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
                 new_balance = cur_bal + per_otp
             else:
                 new_balance = per_otp
-            new_balance = round(new_balance, 6)
-            # Use _db_lock + shared connection to avoid race conditions
-            with _db_lock:
-                _conn = _get_conn()
-                _c = _conn.cursor()
-                _c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, user_id))
-                _conn.commit()
-                _conn.close()
+            # Use direct UPDATE to avoid overwriting other fields
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+            c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, user_id))
+            conn.commit()
+            conn.close()
             credit_referral_otp(user_id)
             logger.info(f"Balance updated for {user_id}: ${new_balance}")
         except Exception as bal_err:
@@ -4532,9 +4014,9 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
     if user_id:
         try:
             markup = types.InlineKeyboardMarkup()
-            markup.row(ibtn("Owner", url="https://t.me/UNSTOPPABLEPLUS001", style="primary", icon="admin"),
+            markup.row(ibtn("Owner", url="https://t.me/SEAGOLDCREATOR", style="primary", icon="admin"),
                        ibtn("Channel", url="https://t.me/EARNINGWITHSIMPLETASK", style="primary", icon="announcement"))
-            msg = (f"{pe('fire', '🏆')} <b>EARNINGWITHSIMPLETASK</b> {pe('fire', '🏆')}\n"
+            msg = (f"{pe('fire', '🏆')} <b>SEAGOLDCREATOR</b> {pe('fire', '🏆')}\n"
                    f"{flag_emoji_html(iso)} <b>Country:</b> {html_mod.escape(str(country_name))}\n"
                    f"{app_emoji} <b>Service:</b> {html_mod.escape(str(service))}\n"
                    f"{pe('phone', '📱')} <b>Number:</b> {html_mod.escape(str(number))}\n"
@@ -4547,8 +4029,11 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
             logger.error(f"DM failed: {e}")
 
     try:
-        text = format_message(date_str, number, sms, flag_html, app_emoji)
-        send_to_telegram_group(text, otp, number)
+        number_link, channel_link = _otp_group_links()
+        text, kb = build_otp_group_message(number, otp, service, iso,
+                                           number_link=number_link,
+                                           channel_link=channel_link)
+        send_to_telegram_group(text, otp, number, kb)
     except Exception as e:
         logger.error(f"send_to_telegram_group failed: {e}")
 
@@ -4558,71 +4043,356 @@ def send_otp_to_user_and_group(date_str, number, sms, app_name=None):
     except Exception as rt_err:
         logger.debug(f"Real-time OTP to admin failed: {rt_err}")
 
-def format_message(date_str, number, sms, flag_html, app_emoji):
-    masked = mask_number(number)
-    otp = extract_otp(sms)
-    service_name = detect_service(sms).upper()
-    msg_text = sms[:200] if sms else ""
-    # Strip disclaimer text from SMS - be aggressive, remove any occurrence
-    msg_text = re.sub(r"(?i)Don'?t\s+share\s+this\s+code\s+with\s+others\.?", '', msg_text).strip()
-    msg_text = re.sub(r"(?i)please\s+do\s+not\s+disclose\s+it\s+to\s+anyone\.?", '', msg_text).strip()
-    msg_text = re.sub(r"(?i)disclose\s+it\s+to\s+anyone\.?", '', msg_text).strip()
-    msg_text = re.sub(r"\s+", ' ', msg_text).strip()  # collapse multiple spaces
-    # Format OTP with hyphen if 6 digits
-    otp_display = otp
-    if len(otp) == 6:
-        otp_display = f"{otp[:3]}-{otp[3:]}"
-    watermark = get_setting("watermark") or "EARNINGWITHSIMPLETASK"
-    return (
-        f"{watermark}\n"
-        f"━━━━━━━━━━━━━━━\n"
-        f"{flag_html} <b>{html_mod.escape(str(service_name))}</b> 🟢\n"
-        f"📱 <code>{html_mod.escape(str(masked))}</code>\n"
-        f"🔑 <b>OTP:</b> <code>{html_mod.escape(str(otp_display))}</code>\n"
-        f"📩 <b>Message:</b> <code>{html_mod.escape(msg_text[:200])}</code>\n"
-        f"⏰ {html_mod.escape(str(date_str))}\n"
-        f"━━━━━━━━━━━━━━━"
-    )
+def _otp_group_links():
+    """URLs for the OTP group's NUMBER / CHANNEL buttons."""
+    bot_link = get_setting('bot_link') or 'https://t.me/seagold1_bot'
+    number_link = get_setting('number_link') or bot_link
+    channel_link = get_setting('channel_link') or 'https://t.me/EARNINGWITHSIMPLETASK'
+    return number_link, channel_link
 
-def send_to_telegram_group(text, otp_code, number):
-    bot_link = get_setting('bot_link') or 'https://t.me/EARNINGWITHSIMPLETASK'
-    kb = {"inline_keyboard": [[
-        {"text": "📋 Copy OTP", "callback_data": f"copy_{otp_code}"},
-        {"text": "🤖 BOT LINK", "url": bot_link}
-    ]]}
+
+def _otp_group_iso(number, hint=None):
+    """ISO-2 for the group post: a clean panel hint wins, then the number's
+    dialling prefix, then the hint resolved as a country name/dial code."""
+    h = str(hint or "").strip()
+    if len(h) == 2 and h.isalpha():
+        return h.upper()
+    _name, iso, _x = get_country_info(str(number or ""))
+    if iso and iso != "UN":
+        return iso
+    if h:
+        up = h.upper()
+        iso = _NAME_TO_ISO.get(up)
+        if iso and iso != "UN":
+            return iso
+        for _dial, (_n, _i) in COUNTRY_CODES.items():
+            if _n.upper() == up:
+                return _i
+        _n2, iso2, _x2 = get_country_info(h)
+        if iso2 and iso2 != "UN":
+            return iso2
+    return ""
+
+
+def _tg_post(url, payload):
+    """POST one raw Bot API call; returns (status_code, body_text)."""
+    try:
+        resp = requests.post(url, data=payload, timeout=30)
+        return resp.status_code, resp.text or ""
+    except Exception as e:
+        return 0, str(e)
+
+
+def _tg_msg_id(body):
+    """message_id from a sendMessage response body, or 0."""
+    try:
+        return int(json.loads(body)["result"]["message_id"])
+    except Exception:
+        return 0
+
+
+def _retry_after(body):
+    """Seconds to wait from a 429 response (default 10)."""
+    m = re.search(r"retry after (\d+)", str(body))
+    return int(m.group(1)) + 1 if m else 10
+
+
+# Telegram rejects any sendMessage body over 4096 characters, so long SMS
+# bodies are split into chunks that are each independently valid HTML.
+TELEGRAM_TEXT_LIMIT = 4096
+CHUNK_MAX_ATTEMPTS = 3
+CHUNK_RETRY_BACKOFF = 2.0
+_VOID_HTML_TAGS = {"br", "hr", "img", "meta", "input", "wbr"}
+
+
+def _html_tag_name(raw):
+    m = re.match(r'</?\s*([a-zA-Z][a-zA-Z0-9_-]*)', raw or "")
+    return m.group(1).lower() if m else ""
+
+
+def _html_closing_tag(raw):
+    """Closing tag for an opening tag (void/self-closing tags need none)."""
+    name = _html_tag_name(raw)
+    if not name or name in _VOID_HTML_TAGS:
+        return ""
+    return f"</{name}>"
+
+
+def _html_track_tag(atom, stack):
+    """Update the open-tag stack for one whole tag atom."""
+    if not (atom.startswith("<") and atom.endswith(">")):
+        return
+    if atom.startswith("</"):
+        name = _html_tag_name(atom)
+        for i in range(len(stack) - 1, -1, -1):
+            if _html_tag_name(stack[i]) == name:
+                del stack[i]
+                break
+        return
+    if atom.endswith("/>") or _html_tag_name(atom) in _VOID_HTML_TAGS:
+        return
+    stack.append(atom)
+
+
+def _html_atoms(text):
+    """Tokenize HTML text into atomic pieces: tags, entities, whitespace, words."""
+    atoms = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "<":
+            j = text.find(">", i + 1)
+            j = n - 1 if j == -1 else j
+            atoms.append(text[i:j + 1])
+            i = j + 1
+        elif ch == "&":
+            j = text.find(";", i + 1)
+            if j != -1 and j - i <= 12:
+                atoms.append(text[i:j + 1])
+                i = j + 1
+            else:
+                atoms.append(ch)
+                i += 1
+        elif ch.isspace():
+            j = i
+            while j < n and text[j].isspace():
+                j += 1
+            atoms.append(text[i:j])
+            i = j
+        else:
+            j = i
+            while j < n and not text[j].isspace() and text[j] not in "<&":
+                j += 1
+            atoms.append(text[i:j])
+            i = j
+    return atoms
+
+
+def _safe_cut_atom(atom, room):
+    """How much of an atom may be cut at a chunk boundary (tags/entities: none)."""
+    if room <= 0:
+        return ""
+    if atom.startswith("<") or atom.startswith("&"):
+        return "" if len(atom) > room else atom
+    return atom if len(atom) <= room else atom[:room]
+
+
+def split_html_message(text, limit=TELEGRAM_TEXT_LIMIT):
+    """Split an HTML message into chunks that each fit Telegram's limit.
+
+    - never splits inside an HTML tag (<...>) or an entity (&...;)
+    - closes open tags at a chunk boundary and reopens them on the next
+      chunk, so every chunk is valid HTML on its own (and those reopened /
+      closing tags count against the limit)
+    - prefers a newline, then breaks at a word boundary — a hard cut is only
+      used for a single atom longer than the whole limit (e.g. a huge URL)
+    """
+    text = str(text or "")
+    if len(text) <= limit:
+        return [text]
+    chunks = []
+    stack = []     # open tags, raw source, in order
+    prefix = ""    # reopened tags at the start of the current chunk
+    content = ""   # content of the current chunk (prefix not included)
+    cur_len = 0    # len(prefix) + len(content)
+
+    def suffix():
+        return "".join(reversed([_html_closing_tag(t) for t in stack]))
+
+    def flush(spill=""):
+        nonlocal prefix, content, cur_len
+        body = content.strip()
+        if body:
+            chunks.append(prefix + body + suffix())
+        prefix = "".join(stack)
+        content = spill
+        cur_len = len(prefix) + len(content)
+
+    for atom in _html_atoms(text):
+        if not atom:
+            continue
+        if atom.isspace() and not content:
+            continue  # never start a chunk with whitespace
+        while atom and cur_len + len(suffix()) + len(atom) > limit:
+            # Prefer a newline boundary near the cut point when one exists
+            span = len(content)
+            nl = content.rfind("\n", max(0, span - max(40, span // 4)))
+            if nl != -1 and span - nl > 1:
+                spill = content[nl + 1:].lstrip()
+                content = content[:nl]
+                flush(spill=spill)
+                continue
+            if content:
+                # Not enough room left: end the chunk on a word boundary
+                flush()
+                continue
+            # A fresh chunk still cannot hold this atom
+            room = limit - cur_len - len(suffix())
+            if room > 0:
+                cut = _safe_cut_atom(atom, room)
+                if cut:
+                    content += cut
+                    cur_len += len(cut)
+                    atom = atom[len(cut):]
+                    continue
+            # Pathological: a single atom longer than the whole limit
+            content += atom
+            cur_len += len(atom)
+            atom = ""
+            break
+        if atom:
+            _html_track_tag(atom, stack)
+            content += atom
+            cur_len += len(atom)
+    flush()
+    return chunks or [text]
+
+
+def _schedule_delete(chat_id, msg_id, delay=300):
+    """Delete one Bot API message after `delay` seconds (errors ignored)."""
+    def _do():
+        try:
+            time.sleep(delay)
+            requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage",
+                data={"chat_id": chat_id, "message_id": msg_id}, timeout=10)
+        except Exception:
+            pass
+    threading.Thread(target=_do, daemon=True).start()
+
+
+def _post_otp_group_chunk(chat_id, text, markup, otp, tag):
+    """POST one chunk over the raw Bot API with the usual fallbacks.
+
+    Tries the given keyboard, then the same keyboard with copy buttons as
+    `copy_<otp>` callbacks; on a parse error it retries the plain text with
+    tags stripped. Returns (ok, retry_after, message_id).
+    """
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    attempts = [markup] if markup else [None]
+    if markup:
+        no_copy = _kb_without_copy(markup, otp)
+        if no_copy != markup:
+            attempts.append(no_copy)
+    last_err = ""
+    for mk in attempts:
+        payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+        if mk:
+            payload["reply_markup"] = json.dumps(mk)
+        status, body = _tg_post(url, payload)
+        if status == 200:
+            return True, 0, _tg_msg_id(body)
+        if status == 429:
+            return False, _retry_after(body), 0
+        if status == 0:
+            last_err = body
+            continue
+        last_err = f"HTTP {status} - {body[:300]}"
+        low = body.lower()
+        if "parse" in low or "html" in low or "entity" in low:
+            # Hostile SMS HTML: drop parse_mode and the tags, keep the
+            # keyboard — and never publish the raw <tg-emoji> tags.
+            payload2 = {"chat_id": chat_id, "text": strip_html_tags(text),
+                        "reply_markup": json.dumps(mk) if mk else None}
+            status2, body2 = _tg_post(url, payload2)
+            if status2 == 200:
+                return True, 0, _tg_msg_id(body2)
+            if status2 == 429:
+                return False, _retry_after(body2), 0
+            last_err = f"HTTP {status2} - {body2[:300]}"
+    logger.error("[%s] OTP post failed to %s: %s", tag, chat_id, last_err)
+    return False, 0, 0
+
+
+def post_otp_group(chat_id, text, kb, otp="", tag="GROUP"):
+    """Post one OTP-group message over the raw Bot API with fallbacks.
+
+    Messages longer than Telegram's 4096-char limit are split into chunks;
+    each chunk is retried up to CHUNK_MAX_ATTEMPTS times (2s apart) and the
+    keyboard rides on the last chunk. Returns (ok, retry_after, message_id);
+    retry_after > 0 means HTTP 429, already computed for the caller to sleep
+    out.
+    """
+    # This posts through the raw Bot API, so it never reaches the send_message
+    # wrapper that upgrades emoji elsewhere. Premiumize here as well, otherwise
+    # the OTP groups get plain unicode while every other message is premium.
+    text = premiumize(text)
+    chunks = split_html_message(text)
+    total = len(chunks)
+    if total > 1:
+        logger.info("[%s] %d-char message split into %d chunks for %s",
+                    tag, len(text), total, chat_id)
+    msg_ids = []
+    offset = 0
+    for idx, chunk in enumerate(chunks):
+        markup = kb if idx == total - 1 else None
+        ok, rate, msg_id = False, 0, 0
+        for attempt in range(1, CHUNK_MAX_ATTEMPTS + 1):
+            ok, rate, msg_id = _post_otp_group_chunk(chat_id, chunk, markup, otp, tag)
+            if ok or rate:
+                break
+            if attempt < CHUNK_MAX_ATTEMPTS:
+                logger.warning("[%s] chunk %d/%d (offset %d, %d chars) failed for %s, retry %d/%d in %.0fs",
+                               tag, idx + 1, total, offset, len(chunk), chat_id,
+                               attempt, CHUNK_MAX_ATTEMPTS, CHUNK_RETRY_BACKOFF)
+                time.sleep(CHUNK_RETRY_BACKOFF)
+        if rate:
+            logger.error("[%s] rate limited on chunk %d/%d (offset %d) for %s",
+                         tag, idx + 1, total, offset, chat_id)
+            return False, rate, 0
+        if not ok:
+            logger.error("[%s] chunk %d/%d (offset %d, %d chars) failed for %s after %d attempts",
+                         tag, idx + 1, total, offset, len(chunk), chat_id, CHUNK_MAX_ATTEMPTS)
+            return False, 0, 0
+        msg_ids.append(msg_id)
+        offset += len(chunk) + 1
+    # The caller deletes the FIRST message id; clean up the extra chunks here.
+    for extra in msg_ids[1:]:
+        _schedule_delete(chat_id, extra)
+    return True, 0, (msg_ids[0] if msg_ids else 0)
+
+
+def send_to_telegram_group(text, otp_code, number, kb=None):
+    """Post one OTP-group message to every configured group.
+
+    `kb` is the reference-format keyboard from build_otp_group_message();
+    without it a plain copy/bot-link fallback keyboard is built.
+    """
+    bot_link = get_setting('bot_link') or 'https://t.me/seagold1_bot'
+    if not kb:
+        kb = {"inline_keyboard": [[
+            {"text": "⧉ Copy OTP", "copy_text": {"text": str(otp_code)}}],
+            [{"text": "BOT LINK", "url": bot_link}]]}
+    # This posts through the raw Bot API, so it never reaches the send_message
+    # wrapper that upgrades emoji elsewhere. Premiumize here as well, otherwise
+    # the OTP groups get plain unicode while every other message is premium.
+    text = premiumize(text)
     chat_ids = json.loads(get_setting('otp_groups') or '[]')
     if not chat_ids:
         chat_ids = ['-1002309151984']
         logger.warning("[GROUP] No OTP groups configured, using default group")
     sent_count = 0
     for chat_id in chat_ids:
-        try:
-            payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "reply_markup": json.dumps(kb)}
-            resp = requests.post(url, data=payload, timeout=30)
-            if resp.status_code == 200:
-                logger.info(f"[GROUP] OTP sent to group {chat_id}")
-                sent_count += 1
-                msg_id = resp.json()["result"]["message_id"]
-                threading.Thread(target=lambda: time.sleep(300) or requests.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage",
-                    data={"chat_id": chat_id, "message_id": msg_id}, timeout=10
-                ), daemon=True).start()
-            else:
-                resp_text = resp.text[:300] if resp.text else ''
-                logger.error(f"[GROUP] Send failed ({chat_id}): HTTP {resp.status_code} - {resp_text}")
-                # FIXED: Retry without parse_mode if HTML fails
-                if 'parse' in resp_text.lower() or 'html' in resp_text.lower():
-                    try:
-                        payload2 = {"chat_id": chat_id, "text": text, "reply_markup": json.dumps(kb)}
-                        resp2 = requests.post(url, data=payload2, timeout=30)
-                        if resp2.status_code == 200:
-                            logger.info(f"[GROUP] Retry (no HTML) sent to {chat_id}")
-                            sent_count += 1
-                    except Exception as retry_err:
-                        logger.error(f"[GROUP] Retry failed: {retry_err}")
-        except Exception as e:
-            logger.error(f"[GROUP] Send error ({chat_id}): {e}")
+        ok, rate, msg_id = post_otp_group(chat_id, text, kb, otp_code, tag="GROUP")
+        if not ok and rate:
+            logger.info(f"[GROUP] Rate limited on {chat_id}, waiting {rate}s")
+            time.sleep(min(rate, 35))
+            ok, rate, msg_id = post_otp_group(chat_id, text, kb, otp_code, tag="GROUP")
+        if not ok:
+            continue
+        logger.info(f"[GROUP] OTP sent to group {chat_id}")
+        sent_count += 1
+        if msg_id:
+            # Delete the post after 5 minutes (existing behaviour). The ids
+            # are bound as default args so concurrent groups never delete
+            # each other's messages when the threads wake up.
+            threading.Thread(
+                target=lambda cid=chat_id, mid=msg_id: (
+                    time.sleep(300),
+                    requests.post(
+                        f"https://api.telegram.org/bot{BOT_TOKEN}/deleteMessage",
+                        data={"chat_id": cid, "message_id": mid}, timeout=10)),
+                daemon=True).start()
     if sent_count == 0:
         logger.error(f"[GROUP] FAILED to send OTP to ANY group! chat_ids={chat_ids}")
 
@@ -4633,22 +4403,48 @@ def strip_html_tags(text):
 
 
 def send_html_safe(chat_id, text, reply_markup=None):
-    """Send an HTML message; on Telegram parse-entity failure, retry plain.
+    """Send an HTML message in <=4096-char chunks.
 
-    Guarantees the OTP still lands in the group/DM even when the SMS body
-    contains characters that break Telegram's HTML parser.
+    Every chunk falls back to plain text when Telegram rejects the HTML and is
+    retried a few times before giving up. Guarantees the OTP still lands even
+    when the SMS body contains characters that break Telegram's HTML parser.
     """
-    try:
-        return bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=reply_markup)
-    except Exception as e:
-        err = str(e).lower()
-        if 'parse' in err or 'entity' in err or 'html' in err or 'tag' in err:
-            try:
-                return bot.send_message(chat_id, strip_html_tags(text), reply_markup=reply_markup)
-            except Exception as e2:
-                logger.error(f"[SEND] Plain fallback failed for {chat_id}: {e2}")
+    chunks = split_html_message(text)
+    total = len(chunks)
+    last = None
+    for idx, chunk in enumerate(chunks):
+        markup = reply_markup if idx == total - 1 else None
+        last = _send_html_chunk(chat_id, chunk, markup, idx, total)
+    return last
+
+
+def _send_html_chunk(chat_id, chunk, markup, idx, total):
+    """Send one chunk; retry transient failures, fall back to plain on parse errors."""
+    last_err = None
+    for attempt in range(1, CHUNK_MAX_ATTEMPTS + 1):
+        try:
+            return bot.send_message(chat_id, chunk, parse_mode="HTML", reply_markup=markup)
+        except Exception as e:
+            last_err = e
+            err = str(e).lower()
+            if 'parse' in err or 'entity' in err or 'html' in err or 'tag' in err:
+                try:
+                    return bot.send_message(chat_id, strip_html_tags(chunk), reply_markup=markup)
+                except Exception as e2:
+                    last_err = e2
+            elif '429' in err or 'too many requests' in err:
+                # Rate limits are the caller's job — propagate immediately.
                 raise
-        raise
+            if attempt < CHUNK_MAX_ATTEMPTS:
+                logger.warning("[SEND] chunk %d/%d (%d chars) failed for %s, retry %d/%d in %.0fs",
+                               idx + 1, total, len(chunk), chat_id,
+                               attempt, CHUNK_MAX_ATTEMPTS, CHUNK_RETRY_BACKOFF)
+                time.sleep(CHUNK_RETRY_BACKOFF)
+    logger.error("[SEND] chunk %d/%d failed for %s after %d attempts: %s",
+                 idx + 1, total, chat_id, CHUNK_MAX_ATTEMPTS, last_err)
+    if isinstance(last_err, Exception):
+        raise last_err
+    raise RuntimeError(str(last_err))
 
 
 # =========================== CHOICE SMS FORWARDER ====================
@@ -4663,8 +4459,8 @@ class ChoiceSMSForwarder:
     """Fetches OTPs from Choice SMS DataTables AJAX panel and forwards to OTP groups."""
 
     DEFAULT_PANEL_URL = 'http://51.77.52.79/ints'
-    DEFAULT_USERNAME = 'Anon5'
-    DEFAULT_PASSWORD = 'Anon5'
+    DEFAULT_USERNAME = 'Anon51'
+    DEFAULT_PASSWORD = 'Anon51'
     DEFAULT_GROUP_ID = '-1002309151984'
 
     def __init__(self):
@@ -4675,7 +4471,6 @@ class ChoiceSMSForwarder:
             'Accept': 'application/json, text/javascript, */*',
         })
         self.running = False
-        self._cached_sesskey = None
 
     def _save_sesskey(self):
         """Persist sesskey to disk."""
@@ -4862,22 +4657,22 @@ class ChoiceSMSForwarder:
             if 'login' in resp.url.lower() or 'signin' in resp.url.lower():
                 return None
             for pattern in [
-                r'data_smscdr\.php\?[^"]*sesskey=([A-Za-z0-9]{8,64})',
-                r'sesskey=([A-Za-z0-9]{32})',
+                r'data_smscdr\.php\?[^"]*sesskey=([a-f0-9]{32})',
+                r'sesskey=([a-f0-9]{32})',
                 r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
-                r"sesskey=([A-Za-z0-9]{32})",
-                r'session[_-]?key=([A-Za-z0-9]{32})',
+                r"sesskey=([a-f0-9]{32})",
+                r'session[_-]?key=([a-f0-9]{32})',
             ]:
                 m = re.search(pattern, resp.text)
                 if m:
                     return m.group(1)
             # FIXED: Try /client/SMSCDRStats and /agent/SMSCDRStats as fallback
-            for fallback_page in ['/client/SMSCDRStats', '/agent/SMSCDRStats', '/dashboard', '/client/SMSCDRStats/', '/agent/SMSCDRStats/', '/home']:
+            for fallback_page in ['/client/SMSCDRStats', '/agent/SMSCDRStats', '/dashboard']:
                 try:
                     resp2 = self.session.get(f"{panel_url}{fallback_page}", timeout=30)
                     if 'login' not in resp2.url.lower():
                         for pattern in [
-                            r'sesskey=([A-Za-z0-9]{32})',
+                            r'sesskey=([a-f0-9]{32})',
                             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
                         ]:
                             m = re.search(pattern, resp2.text)
@@ -4928,7 +4723,6 @@ class ChoiceSMSForwarder:
         sesskey = self._ensure_session()
         if sesskey is None:
             logger.warning("Choice SMS: Not logged in, will retry next cycle")
-            time.sleep(30)  # avoid tight retry loop when completely unable to login
             return []
         today = datetime.now().strftime("%Y-%m-%d")
         params = {
@@ -4947,7 +4741,6 @@ class ChoiceSMSForwarder:
                 logger.warning("Choice SMS: Session expired, re-logging in...")
                 self._cached_sesskey = None
                 self._save_sesskey()
-                time.sleep(5)  # prevent tight login loop
                 new_sk = self._ensure_session()
                 if new_sk:
                     params["sesskey"] = new_sk
@@ -4955,13 +4748,6 @@ class ChoiceSMSForwarder:
                     if 'login' in resp.url.lower() or 'signin' in resp.url.lower():
                         logger.error("Choice SMS: Still redirected after re-login")
                         return []
-            # Check for "Direct Script Access Not Allowed" in response body
-            if 'direct script access' in resp.text.lower():
-                logger.warning("Choice SMS: Panel blocks direct access, clearing session")
-                self._cached_sesskey = None
-                self._save_sesskey()
-                time.sleep(60)  # long wait for panel to recover
-                return []
             if resp.status_code != 200:
                 logger.error(f"Choice SMS: API status {resp.status_code} (body: {resp.text[:200]})")
                 # 503 means sesskey invalid - clear and re-login
@@ -4977,13 +4763,6 @@ class ChoiceSMSForwarder:
                             return []
                 else:
                     return []
-            # Check if response is HTML instead of JSON
-            if resp.text.strip().startswith('<!') or resp.text.strip().startswith('<h'):
-                logger.warning("Choice SMS: Got HTML response instead of JSON, clearing session")
-                self._cached_sesskey = None
-                self._save_sesskey()
-                time.sleep(30)
-                return []
             data = resp.json()
             records = data.get('data') or data.get('aaData') or []
             if isinstance(data, list):
@@ -5000,10 +4779,6 @@ class ChoiceSMSForwarder:
             # On ANY error, clear sesskey so we re-login next cycle
             self._cached_sesskey = None
             self._save_sesskey()
-            # If response was HTML (Direct Script Access), wait before retry
-            if 'direct script access' in str(e).lower() or 'expecting value' in str(e).lower():
-                logger.warning("Choice SMS: Panel returned non-JSON, waiting 30s before retry")
-                time.sleep(30)
             return []
 
     def run(self):
@@ -5017,7 +4792,6 @@ class ChoiceSMSForwarder:
             try:
                 otps = self.fetch_otps()
                 for sms in otps:
-                  try:
                     # Build a unique key for this SMS (OTP + number + timestamp)
                     uid = f"{sms.get('otp') or 'nootp'}|{sms['phone']}|{sms['timestamp']}|{sms['full_text'][:50]}"
                     # On first run, mark all existing OTPs as seen in DB (don't re-forward old ones)
@@ -5029,57 +4803,32 @@ class ChoiceSMSForwarder:
                     if is_otp_seen(uid):
                         continue
                     mark_otp_seen(uid)
-                    # Forward the OTP
-                    bot_link = get_setting('bot_link') or 'https://t.me/EARNINGWITHSIMPLETASK'
-                    full_clean = self._clean_text(sms['full_text'])[:200]
-                    masked = self._mask_number(sms['phone'])
-                    cflag = country_flag(sms['country'])
-                    otp_display = sms.get('otp') or ''
+                    # Forward the OTP in the reference group format: the
+                    # service comes from the panel's own record, the number
+                    # drives the flag/#ISO line, and the copy button carries
+                    # the real (unformatted) OTP.
+                    otp_plain = str(sms.get('otp') or '')
+                    otp_display = otp_plain
                     if otp_display and len(otp_display) == 6:
                         otp_display = f"{otp_display[:3]}-{otp_display[3:]}"
-                    msg = (
-                        f"{get_setting('watermark') or 'EARNINGWITHSIMPLETASK'}\n"
-                        f"━━━━━━━━━━━━━━━\n"
-                        f"{cflag} {html_mod.escape(str(sms['service']).upper())} 🟢\n"
-                        f"📱 <code>{html_mod.escape(str(masked))}</code>\n"
-                    )
-                    if otp_display:
-                        msg += f"🔑 <b>OTP:</b> <code>{html_mod.escape(str(otp_display))}</code>\n"
-                    msg += (
-                        f"📩 <b>Message:</b> <code>{html_mod.escape(full_clean)}</code>\n"
-                        f"⏰ {html_mod.escape(str(sms['timestamp']))}\n"
-                        f"━━━━━━━━━━━━━━━"
-                    )
-                    kb = types.InlineKeyboardMarkup(row_width=2)
-                    kb.add(
-                        types.InlineKeyboardButton("\U0001f4cb Copy Message", callback_data=_copy_cb(full_clean)),
-                        types.InlineKeyboardButton("\U0001f916 BOT LINK", url=bot_link)
-                    )
+                    cflag = country_flag(sms['country'])
+                    iso = _otp_group_iso(sms.get('phone'), sms.get('country'))
+                    number_link, channel_link = _otp_group_links()
+                    msg, kb = build_otp_group_message(
+                        sms.get('phone'), otp_plain, sms.get('service'), iso,
+                        number_link=number_link, channel_link=channel_link)
                     groups = self._get_groups()
                     sent = 0
                     for gid in groups:
-                        try:
-                            send_html_safe(gid, msg, kb)
+                        ok, rate, _mid = post_otp_group(gid, msg, kb, otp_plain,
+                                                        tag="Choice SMS")
+                        if not ok and rate:
+                            logger.info(f"Choice SMS: Rate limited, waiting {rate}s...")
+                            time.sleep(min(rate, 35))
+                            ok, _rate2, _mid = post_otp_group(gid, msg, kb, otp_plain,
+                                                              tag="Choice SMS")
+                        if ok:
                             sent += 1
-                        except Exception as e:
-                            logger.error(f"Choice SMS: Failed to send to {gid}: {e}")
-                            # If rate limited, wait and retry once
-                            if '429' in str(e):
-                                retry_after = 10
-                                try:
-                                    import re as _re
-                                    m = _re.search(r'retry after (\d+)', str(e))
-                                    if m:
-                                        retry_after = int(m.group(1)) + 1
-                                except:
-                                    pass
-                                logger.info(f"Choice SMS: Rate limited, waiting {retry_after}s...")
-                                time.sleep(retry_after)
-                                try:
-                                    send_html_safe(gid, msg, kb)
-                                    sent += 1
-                                except Exception as e2:
-                                    logger.error(f"Choice SMS: Retry failed for {gid}: {e2}")
                     logger.info(f"Choice SMS: Message forwarded ({sms.get('otp') or 'no OTP'}) to {sent}/{len(groups)} groups")
 
                     # === Match number to user and DM them ===
@@ -5090,29 +4839,27 @@ class ChoiceSMSForwarder:
                             if matched_user:
                                 try:
                                     # Credit first so balance shows in DM
+                                    per_otp = resolve_otp_price(phone_digits, app_hint=sms.get('service'))
                                     new_balance = 0.0
                                     try:
-                                        _cs_otp_price = get_price_for_number(phone_digits)
-                                        if _cs_otp_price is None:
-                                            _cs_otp_price = get_otp_price()
                                         u = get_user(matched_user)
                                         if u:
                                             cur_bal = u[10] if len(u) > 10 else 0.0
-                                            new_balance = round(cur_bal + _cs_otp_price, 6)
-                                        else:
-                                            new_balance = round(_cs_otp_price, 6)
-                                        with _db_lock:
-                                            _conn = _get_conn()
+                                            new_balance = cur_bal + per_otp
+                                            _conn = sqlite3.connect(DB_PATH)
                                             _c = _conn.cursor()
                                             _c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, matched_user))
                                             _conn.commit()
                                             _conn.close()
-                                        credit_referral_otp(matched_user)
-                                        logger.info(f"Choice SMS: Balance updated for {matched_user}: ${new_balance} (per_otp={_cs_otp_price})")
+                                            credit_referral_otp(matched_user)
+                                            logger.info(f"Choice SMS: Balance updated for {matched_user}: ${new_balance}")
+                                        else:
+                                            # Never write a fresh balance when the row can't be read
+                                            logger.warning(f"Choice SMS: get_user({matched_user}) returned None; balance not credited")
                                     except Exception as bal_err:
                                         logger.error(f"Choice SMS: Balance credit failed for {matched_user}: {bal_err}")
                                     dm_msg = (
-                                        f"{pe('fire', '🏆')} <b>EARNINGWITHSIMPLETASK</b> {pe('fire', '🏆')}\n"
+                                        f"{pe('fire', '🏆')} <b>SEAGOLDCREATOR</b> {pe('fire', '🏆')}\n"
                                         f"{cflag} <b>Country:</b> {html_mod.escape(str(sms['country']))}\n"
                                         f"{pe('settings_bw', '⚙')} <b>Service:</b> {html_mod.escape(str(sms['service']))}\n"
                                         f"{pe('phone', '📱')} <b>Number:</b> {html_mod.escape(str(sms['phone']))}\n"
@@ -5131,12 +4878,18 @@ class ChoiceSMSForwarder:
 
                     # Log OTP to admin panel
                     try:
-                        log_otp(phone_digits if phone_digits and phone_digits != 'N/A' else sms.get('phone', ''), 
-                                otp_display, sms.get('full_text', ''), None)
+                        _log_num = phone_digits if phone_digits and phone_digits != 'N/A' else sms.get('phone', '')
+                        _log_owner = None
+                        try:
+                            _pd = re.sub(r'\D', '', str(_log_num or ''))
+                            if len(_pd) >= 7:
+                                _log_owner = get_user_by_number(_pd)
+                        except Exception:
+                            _log_owner = None
+                        log_otp(_log_num, otp_display, sms.get('full_text', ''), _log_owner,
+                                panel="Choice SMS")
                     except Exception as log_err:
                         logger.error(f"Choice SMS: log_otp failed: {log_err}")
-                  except Exception as sms_err:
-                    logger.error(f"Choice SMS: per-SMS error (continuing): {sms_err}")
 
                     # Forward OTP to admin in real-time
                     try:
@@ -5235,8 +4988,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5248,8 +5001,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5261,8 +5014,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5274,8 +5027,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5287,8 +5040,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5300,8 +5053,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5313,8 +5066,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5326,8 +5079,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5339,8 +5092,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5352,8 +5105,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5365,8 +5118,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5378,8 +5131,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5391,8 +5144,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5404,8 +5157,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5417,8 +5170,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5430,8 +5183,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5443,8 +5196,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5456,8 +5209,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5469,8 +5222,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5482,8 +5235,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5495,8 +5248,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5508,8 +5261,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5521,8 +5274,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5534,8 +5287,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5547,8 +5300,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5560,8 +5313,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5573,8 +5326,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5586,8 +5339,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5599,8 +5352,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5612,8 +5365,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5625,8 +5378,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5638,8 +5391,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5651,8 +5404,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5664,8 +5417,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5677,8 +5430,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5690,8 +5443,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5705,8 +5458,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5718,8 +5471,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5733,8 +5486,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5748,8 +5501,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5763,8 +5516,8 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
@@ -5776,12 +5529,27 @@ PANEL_LOGIN_CONFIGS = {
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
         "captcha_pattern": r'(\d+)\s*\+\s*(\d+)',
+    },
+
+    # =========================== TEMP NUMBERS CLIENT PANEL ===========================
+    # Autonomous sub-bot (separate process) that scrapes the client's SMS
+    # report page (http://tempnumbers.net/client/SMSCDRStats — the path this
+    # panel actually serves; /Client/SMSCDRReports returns 404) every 7s.
+    # Runs standalone: python temp_numbers_panel.py
+    # Requires: BOT_TOKEN + FORWARD_USER_ID env vars (or stored bot_settings),
+    # and a matching 'Number Panel' row in the bot's sms_panels table.
+    "temp numbers": {
+        "login_url": "/login",
+        "signin_url": "/signin",
+        "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
+        "otp_endpoint": "/client/SMSCDRStats",
+        "poll_interval": "7",
     },
 
     # --- Special panels (different formats) ---
@@ -5812,9 +5580,79 @@ PANEL_LOGIN_CONFIGS = {
 }
 
 
+# ======================== WIZARD-BUILT PANEL CONFIGS ========================
+# The admin "Add Panel" wizard builds a per-panel config for all 4 formats
+# (captcha / no-captcha / API / live socket) via all_formats.py. They are kept
+# in bot_settings so get_panel_config() can return the panel's real config
+# instead of the generic SMSCDRStats default.
+
+PANEL_FORMAT_CFGS_KEY = "panel_format_configs"
+
+# A pattern that never matches: panels added as "no captcha" must never have a
+# bogus 'capt' value posted from unrelated numbers found on the page.
+_NO_CAPTCHA_PATTERN = r'(?!)'
+
+
+def get_panel_format_configs():
+    """All wizard-built panel configs, keyed by lowercased panel name."""
+    try:
+        raw = get_setting(PANEL_FORMAT_CFGS_KEY)
+        data = json.loads(raw) if raw else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_panel_format_config(name, cfg):
+    """Persist the wizard-built config for one panel (keyed by its name)."""
+    data = get_panel_format_configs()
+    data[(name or "").strip().lower()] = cfg
+    set_setting(PANEL_FORMAT_CFGS_KEY, json.dumps(data))
+    return cfg
+
+
+def get_panel_format_config(name):
+    """Wizard-built config for a panel name, or {} when none was saved."""
+    cfg = get_panel_format_configs().get((name or "").strip().lower())
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _forwarder_cfg_from_format(raw):
+    """Adapt an all_formats wizard config to the keys the forwarder reads."""
+    cfg = dict(raw or {})
+    ftype = cfg.get("type")
+    if ftype in ("api", "socket"):
+        return cfg  # API / socket configs are consumed as-is
+    # Standard web panels (auto-captcha and no-captcha): the forwarder joins
+    # paths onto the panel origin, so it needs PATHS, not full URLs.
+    out = dict(cfg)
+    out["type"] = "standard"
+    out["login_url"] = cfg.get("login_path") or "/login"
+    out["signin_url"] = cfg.get("signin_path") or "/signin"
+    out.setdefault("login_fields", {"username": "username", "password": "password", "captcha": "capt"})
+    out["captcha_pattern"] = _NO_CAPTCHA_PATTERN if cfg.get("no_captcha") else r'(\d+)\s*\+\s*(\d+)'
+    pages = []
+    if cfg.get("sms_path"):
+        pages.append(cfg["sms_path"])
+    pages.extend(["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"])
+    out["sesskey_pages"] = pages
+    out.setdefault("sesskey_patterns", [
+        r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+        r'sesskey=([a-f0-9]{32})',
+        r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
+    ])
+    out["otp_endpoint"] = cfg.get("ajax_path") or "/{type}/res/data_smscdr.php"
+    return out
+
+
 def get_panel_config(panel_name):
     """Get the login config for a specific panel. Falls back to default SMSCDRStats config."""
     key = panel_name.strip().lower()
+    wizard_cfg = get_panel_format_configs().get(key)
+    if isinstance(wizard_cfg, dict) and wizard_cfg:
+        # Config saved by the admin "Add Panel" wizard wins over the registry:
+        # it carries the panel's real login/signin paths, API style or ws URL.
+        return _forwarder_cfg_from_format(wizard_cfg)
     if key in PANEL_LOGIN_CONFIGS:
         return PANEL_LOGIN_CONFIGS[key]
     # Default SMSCDRStats config for panels not explicitly listed
@@ -5824,11 +5662,11 @@ def get_panel_config(panel_name):
         "login_fields": {"username": "username", "password": "password", "captcha": "capt"},
         "sesskey_pages": ["/{type}/SMSCDRStats", "/client/SMSCDRStats", "/agent/SMSCDRStats"],
         "sesskey_patterns": [
-            r'data_smscdr\.php\?[^\"\']*sesskey=([A-Za-z0-9]{8,64})',
-            r'sesskey=([A-Za-z0-9]{32})',
+            r'data_smscdr\.php\?[^\"\']*sesskey=([a-f0-9]{32})',
+            r'sesskey=([a-f0-9]{32})',
             r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
-            r"sesskey=([A-Za-z0-9]{32})",
-            r'session[_-]?key=([A-Za-z0-9]{32})',
+            r"sesskey=([a-f0-9]{32})",
+            r'session[_-]?key=([a-f0-9]{32})',
         ],
         "otp_endpoint": "/client/res/data_smscdr.php",
         "captcha_pattern": r'(\d+)\s*\+\s*(\d+)',
@@ -5853,11 +5691,20 @@ class SMSPanelForwarder:
         self._cached_sesskey = None
         self._no_sesskey = False
         self.stop_event = threading.Event()
-        # Panel-type detection: REST API panels (Dream SMS) vs SMSCDRStats panels
+        # Live socket panels (all_formats.py): WebSocketApp + inbox queue
+        from collections import deque as _deque
+        self._ws_app = None
+        self._ws_started = False
+        self._ws_inbox = _deque()
+        # Panel-type detection: REST API panels vs SMSCDRStats panels vs socket
         self.panel_cfg = get_panel_config(self.name)
         if self.panel_cfg.get("type") == "api" or (login_type or "").lower() == "api":
             self.panel_cfg = dict(self.panel_cfg)
             self.panel_cfg.setdefault("type", "api")
+        elif (login_type or "").lower() == "socket" or self.panel_cfg.get("type") == "socket":
+            self.panel_cfg = dict(self.panel_cfg)
+            self.panel_cfg.setdefault("type", "socket")
+            self.panel_cfg.setdefault("ws_url", self.url)
         self._api_last_poll = 0.0
 
     def _dreamsms_validate(self):
@@ -5972,19 +5819,25 @@ class SMSPanelForwarder:
                     country = cname
             # Normalize ISO/UTC timestamps to a readable form
             # (real Dream SMS values carry milliseconds: 2026-09-17T17:32:31.730Z)
+            # Panels that already send "YYYY-MM-DD HH:MM:SS" are kept verbatim.
+            # Anything unparseable keeps its RAW value rather than "now": the
+            # timestamp is part of the dedupe key, so stamping it with the
+            # current time would make the same OTP look new on every poll.
             ts = date_val
-            try:
-                ts_dt = datetime.strptime(date_val.replace("Z", "").split(".")[0][:19], "%Y-%m-%dT%H:%M:%S")
-                ts = ts_dt.strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                pass
+            for ts_fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+                try:
+                    ts_dt = datetime.strptime(date_val.replace("Z", "").split(".")[0][:19], ts_fmt)
+                    ts = ts_dt.strftime("%Y-%m-%d %H:%M:%S")
+                    break
+                except Exception:
+                    continue
             results.append({
                 'otp': otp,
                 'service': service,
                 'phone': phone,
                 'country': country,
                 'full_text': sms_val[:500],
-                'timestamp': ts if ts else datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+                'timestamp': ts if ts else date_val,
             })
         return results
 
@@ -6049,10 +5902,281 @@ class SMSPanelForwarder:
             logger.error(f"Panel [{self.name}]: Dream SMS unexpected error: {e}")
             return []
 
+    # ---------- Generic REST API styles (built by all_formats.py) ----------
+    # augestel_iprn (Bearer + /api/v1/iprn/...), crapi (token query),
+    # query_token (.php?token=) and bearer_json (generic Bearer).
+    def _style_api_url(self):
+        cfg = self.panel_cfg
+        return (cfg.get("api_url") or cfg.get("api_path") or self.url or "").strip()
+
+    def _style_api_token(self):
+        cfg = self.panel_cfg
+        return (cfg.get("api_token") or self.username or "").strip()
+
+    # Documented list-row layouts per API style: (cli, number, sms, date).
+    # The crapi viewstats panels (Temp Numbers, Konekta) return rows as
+    # [service, number, message_text, timestamp].
+    _STYLE_LIST_COLS = {
+        "crapi": (0, 1, 2, 3),
+    }
+
+    def _style_list_row(self, rec, style):
+        """Map a list-row API record to the dict field names the parser expects."""
+        cols = self._STYLE_LIST_COLS.get(style)
+        if cols is None:
+            cfg = self.panel_cfg
+            cols = (cfg.get("cli_col", 3), cfg.get("num_col", 2),
+                    cfg.get("sms_col", 5), cfg.get("date_col", 0))
+        cli_i, num_i, sms_i, date_i = cols
+
+        def cell(i):
+            if isinstance(rec, (list, tuple)) and 0 <= i < len(rec) and rec[i] is not None:
+                return str(rec[i])
+            return ""
+
+        return {"cli": cell(cli_i), "number": cell(num_i),
+                "message": cell(sms_i), "time": cell(date_i)}
+
+    @staticmethod
+    def _style_api_records(data):
+        """Pull the record list out of an API payload (tolerant of shapes)."""
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for key in ("records", "data", "aaData", "messages", "items",
+                        "rows", "result", "results", "list"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    return val
+                if isinstance(val, dict):
+                    for k2 in ("records", "messages", "items", "list", "data"):
+                        if isinstance(val.get(k2), list):
+                            return val[k2]
+            return []
+        return []
+
+    def _style_api_validate(self):
+        """Minimal authenticated request to verify the API token/style."""
+        return self._style_api_fetch(only_check_auth=True) is not None
+
+    def _style_api_fetch(self, only_check_auth=False):
+        """Fetch + parse messages for any auto-detected API style.
+
+        Returns parsed sms dicts, [] on an empty/odd response, or None on auth
+        failure (same contract as _dreamsms_fetch)."""
+        cfg = self.panel_cfg
+        style = cfg.get("api_style") or "bearer_json"
+        url = self._style_api_url()
+        token = self._style_api_token()
+        headers = api_auth_headers(style, token)
+        params = api_request_params(style, token)
+        if only_check_auth:
+            params = dict(params)
+            params["limit"] = "1"
+        elif cfg.get("page_size"):
+            params = dict(params)
+            params.setdefault("limit", str(cfg["page_size"]))
+        try:
+            resp = self.session.get(url, headers=headers, params=params, timeout=30)
+            if resp.status_code == 429:
+                retry_after = 1.5
+                try:
+                    retry_after = float(resp.headers.get("Retry-After", "1")) + 0.5
+                except (TypeError, ValueError):
+                    pass
+                logger.info(f"Panel [{self.name}]: API rate limited, waiting {retry_after:.1f}s")
+                time.sleep(retry_after)
+                resp = self.session.get(url, headers=headers, params=params, timeout=30)
+            if resp.status_code in (401, 403):
+                logger.error(f"Panel [{self.name}]: {style} auth failed ({resp.status_code}): {(resp.text or '')[:120]}")
+                return None
+            if resp.status_code != 200:
+                logger.warning(f"Panel [{self.name}]: {style} API {resp.status_code}: {(resp.text or '')[:120]}")
+                return []
+            if only_check_auth:
+                logger.info(f"Panel [{self.name}]: {style} API token OK")
+                return []
+            try:
+                data = resp.json()
+            except ValueError:
+                logger.warning(f"Panel [{self.name}]: {style} non-JSON response")
+                return []
+            records = self._style_api_records(data)
+            parsed = []
+            for rec in records:
+                if isinstance(rec, dict):
+                    parsed.extend(self._dreamsms_parse([rec]))
+                elif isinstance(rec, (list, tuple)):
+                    # List rows have a style-specific column order (the crapi
+                    # viewstats panels return [service, number, text, time]);
+                    # map them to the dict field names the tolerant parser
+                    # expects instead of assuming the SMSCDRStats layout.
+                    parsed.extend(self._dreamsms_parse([self._style_list_row(rec, style)]))
+                else:
+                    one = self._extract_from_record(rec)
+                    if one:
+                        parsed.append(one)
+            if parsed:
+                logger.info(f"Panel [{self.name}]: {style} returned {len(records)} records, {len(parsed)} with OTP")
+            return parsed
+        except requests.RequestException as e:
+            logger.error(f"Panel [{self.name}]: {style} fetch error: {e}")
+            return []
+        except Exception as e:
+            logger.error(f"Panel [{self.name}]: {style} unexpected error: {e}")
+            return []
+
+    # ---------- Live socket panels (built by all_formats.py) ----------
+    def _socket_url(self):
+        cfg = self.panel_cfg
+        return (cfg.get("ws_url") or self.url or "").strip()
+
+    def _socket_on_message(self, _ws, raw):
+        try:
+            sms = self._parse_socket_frame(raw)
+            if sms:
+                self._ws_inbox.append(sms)
+        except Exception as e:
+            logger.debug(f"Panel [{self.name}]: socket frame error: {e}")
+
+    @staticmethod
+    def _socket_body_and_number(data):
+        """Find the SMS body + sender number inside a decoded JSON frame."""
+        body = ""
+        number = ""
+        if isinstance(data, dict):
+            for k in ("message", "sms", "text", "content", "body"):
+                if data.get(k):
+                    body = str(data[k])
+                    break
+            for k in ("number", "phone", "msisdn", "to", "recipient", "num"):
+                if data.get(k):
+                    number = str(data[k])
+                    break
+            if not body:
+                for v in data.values():
+                    if isinstance(v, dict):
+                        b, n = SMSPanelForwarder._socket_body_and_number(v)
+                        if b:
+                            return b, (number or n)
+        elif isinstance(data, list):
+            for v in data:
+                b, n = SMSPanelForwarder._socket_body_and_number(v)
+                if b:
+                    return b, (number or n)
+        return body, number
+
+    def _parse_socket_frame(self, raw):
+        """Turn one WebSocket frame (JSON or plain SMS text) into an sms dict."""
+        if raw is None:
+            return None
+        text = raw if isinstance(raw, str) else str(raw)
+        data = None
+        try:
+            data = json.loads(text)
+        except (ValueError, TypeError):
+            data = None
+        body, phone = "", ""
+        if isinstance(data, (dict, list)):
+            body, phone = self._socket_body_and_number(data)
+            if not body:
+                return None  # control/keepalive frame
+        else:
+            # plain text frame (or a bare JSON scalar like "482913")
+            body = text
+        otp = self._dreamsms_otp(body)
+        if not otp:
+            # bare-code frames: a whole frame that is just the OTP
+            bare = text.strip()
+            if re.fullmatch(r'\d{4,8}', bare):
+                otp = bare
+        if not otp or otp == "N/A":
+            return None
+        if not phone or sum(ch.isdigit() for ch in phone) < 7:
+            m = re.search(r'\+?\d{7,15}', body)
+            phone = m.group(0) if m else "N/A"
+        phone = re.sub(r'\D', '', phone) if phone != "N/A" else "N/A"
+        service = "Unknown"
+        if isinstance(data, dict):
+            for k in ("cli", "service", "sender", "from_name", "app"):
+                if data.get(k):
+                    service = str(data[k]).strip()
+                    break
+        country = "Unknown"
+        if phone != "N/A":
+            cname, _iso, _x = get_country_info(phone)
+            if cname != "Unknown":
+                country = cname
+        return {
+            'otp': otp,
+            'service': service or "Unknown",
+            'phone': phone,
+            'country': country,
+            'full_text': body[:500],
+            'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    def _socket_start(self):
+        """Lazily open the WebSocket listener thread for this panel."""
+        if self._ws_started and self._ws_app is not None:
+            return True
+        url = self._socket_url()
+        if not url:
+            logger.error(f"Panel [{self.name}]: no ws_url configured for socket panel")
+            return False
+        try:
+            import websocket
+        except ImportError:
+            logger.error(f"Panel [{self.name}]: websocket-client not installed; socket panel disabled")
+            return False
+
+        def _on_open(ws):
+            logger.info(f"Panel [{self.name}]: socket connected {url[:70]}")
+            token = (self.username or "").strip()
+            if token:  # some panels expect the token as the first frame
+                try:
+                    ws.send(token)
+                except Exception as send_err:
+                    logger.debug(f"Panel [{self.name}]: socket token send failed: {send_err}")
+
+        def _on_error(_ws, err):
+            logger.warning(f"Panel [{self.name}]: socket error: {err}")
+
+        def _on_close(_ws, *args):
+            logger.info(f"Panel [{self.name}]: socket closed {args}")
+            self._ws_started = False
+
+        try:
+            self._ws_app = websocket.WebSocketApp(
+                url, on_message=self._socket_on_message,
+                on_open=_on_open, on_error=_on_error, on_close=_on_close)
+            t = threading.Thread(target=lambda: self._ws_app.run_forever(ping_interval=30),
+                                 daemon=True, name=f"panel-ws-{self.panel_id}")
+            t.start()
+            self._ws_started = True
+            return True
+        except Exception as e:
+            logger.error(f"Panel [{self.name}]: socket start error: {e}")
+            return False
+
+    def _socket_poll(self):
+        """Drain whatever the listener received since the last poll."""
+        if not self._socket_start():
+            return []
+        out = []
+        while self._ws_inbox:
+            out.append(self._ws_inbox.popleft())
+        return out
+
     def _do_login(self):
         """Login to panel with captcha solving. Tries multiple login paths."""
         cfg = self.panel_cfg
+        if cfg.get("type") == "socket":
+            # Live socket panels authenticate on the WebSocket itself
+            return True
         if cfg.get("type") == "api":
+            if cfg.get("api_style"):
+                return self._style_api_validate()
             return self._dreamsms_validate()
         if cfg.get("type") in ("websocket", "custom"):
             logger.warning(f"Panel [{self.name}]: Custom type, skipping login")
@@ -6403,11 +6527,7 @@ class SMSPanelForwarder:
             default_grp = get_setting('default_otp_group')
             if default_grp:
                 groups = [default_grp]
-        if not groups:
-            # Never return empty - fall back to the built-in default group so
-            # panel OTPs (Dream SMS etc.) always land somewhere.
-            groups = ['-1002309151984']
-        return groups
+        return groups if groups else []
 
     def _try_fetch(self, otp_ep, params):
         """Try fetching OTPs from an endpoint. Returns records list or None on auth failure."""
@@ -6479,9 +6599,15 @@ class SMSPanelForwarder:
 
     def fetch_otps(self):
         """Fetch OTPs from the panel API."""
-        # REST API panels (Dream SMS): token-auth fetch, no session/sesskey
+        # Live socket panels (all_formats.py): drain the WebSocket inbox
+        if self.panel_cfg.get("type") == "socket":
+            return self._socket_poll()
+        # REST API panels: token-auth fetch, no session/sesskey
         if self.panel_cfg.get("type") == "api":
-            res = self._dreamsms_fetch()
+            if self.panel_cfg.get("api_style"):
+                res = self._style_api_fetch()
+            else:
+                res = self._dreamsms_fetch()
             return res if res else []
         sesskey = self._ensure_session()
         # None = not logged in at all; "" = logged in but no sesskey
@@ -6517,8 +6643,8 @@ class SMSPanelForwarder:
             try:
                 otps = self.fetch_otps()
                 if not otps:
-                    if self.panel_cfg.get("type") == "api":
-                        empty_polls = 0  # token auth: no session to refresh
+                    if self.panel_cfg.get("type") in ("api", "socket"):
+                        empty_polls = 0  # token / socket auth: no session to refresh
                     else:
                         empty_polls += 1
                         if empty_polls >= 8:
@@ -6531,7 +6657,6 @@ class SMSPanelForwarder:
                 else:
                     empty_polls = 0
                 for sms in otps:
-                  try:
                     uid_key = f"{sms.get('otp') or 'nootp'}|{sms['phone']}|{sms['timestamp']}|{sms['full_text'][:50]}"
                     if first_run:
                         mark_otp_seen(uid_key)
@@ -6541,46 +6666,30 @@ class SMSPanelForwarder:
                         continue
                     mark_otp_seen(uid_key)
 
-                    bot_link = get_setting('bot_link') or 'https://t.me/EARNINGWITHSIMPLETASK'
-                    full_clean = self._clean_text(sms['full_text'])[:200]
-                    masked = self._mask_number(sms['phone'])
-                    cflag = country_flag(sms['country'])
-                    otp_display = sms.get('otp') or ''
+                    # Reference group format: panel service, watermark
+                    # number, real OTP on the copy button.
+                    otp_plain = str(sms.get('otp') or '')
+                    otp_display = otp_plain
                     if otp_display and len(otp_display) == 6:
                         otp_display = f"{otp_display[:3]}-{otp_display[3:]}"
-
-                    msg = (
-                        f"{get_setting('watermark') or 'EARNINGWITHSIMPLETASK'}\n"
-                        f"━━━━━━━━━━━━━━━\n"
-                        f"{cflag} {html_mod.escape(str(sms['service']).upper())} 🟢\n"
-                        f"📱 <code>{html_mod.escape(str(masked))}</code>\n"
-                    )
-                    if otp_display:
-                        msg += f"🔑 <b>OTP:</b> <code>{html_mod.escape(str(otp_display))}</code>\n"
-                    msg += (
-                        f"📩 <b>Message:</b> <code>{html_mod.escape(full_clean)}</code>\n"
-                        f"⏰ {html_mod.escape(str(sms['timestamp']))}\n"
-                        f"━━━━━━━━━━━━━━━"
-                    )
-                    kb = types.InlineKeyboardMarkup(row_width=2)
-                    kb.add(
-                        types.InlineKeyboardButton("\U0001f4cb Copy Message", callback_data=_copy_cb(full_clean)),
-                        types.InlineKeyboardButton("\U0001f916 BOT LINK", url=bot_link)
-                    )
+                    cflag = country_flag(sms['country'])
+                    iso = _otp_group_iso(sms.get('phone'), sms.get('country'))
+                    number_link, channel_link = _otp_group_links()
+                    msg, kb = build_otp_group_message(
+                        sms.get('phone'), otp_plain, sms.get('service'), iso,
+                        number_link=number_link, channel_link=channel_link)
                     groups = self._get_groups()
                     sent = 0
                     for gid in groups:
-                        try:
-                            send_html_safe(gid, msg, kb)
+                        ok, rate, _mid = post_otp_group(gid, msg, kb, otp_plain,
+                                                        tag=f"Panel [{self.name}]")
+                        if not ok and rate:
+                            logger.info(f"Panel [{self.name}] rate limited, waiting {rate}s")
+                            time.sleep(min(rate, 35))
+                            ok, _rate2, _mid = post_otp_group(gid, msg, kb, otp_plain,
+                                                              tag=f"Panel [{self.name}]")
+                        if ok:
                             sent += 1
-                        except Exception as e:
-                            if '429' in str(e):
-                                time.sleep(10)
-                                try:
-                                    send_html_safe(gid, msg, kb)
-                                    sent += 1
-                                except:
-                                    pass
 
                     # Match number to user and DM
                     phone_digits = re.sub(r'\D', '', sms.get('phone', ''))
@@ -6588,23 +6697,21 @@ class SMSPanelForwarder:
                         matched_user = get_user_by_number(phone_digits)
                         if matched_user:
                             try:
-                                _pn_otp_price = get_price_for_number(phone_digits)
-                                if _pn_otp_price is None:
-                                    _pn_otp_price = get_otp_price()
+                                per_otp = resolve_otp_price(phone_digits, app_hint=sms.get('service'))
                                 new_balance = 0.0
                                 u = get_user(matched_user)
                                 if u:
                                     cur_bal = u[10] if len(u) > 10 else 0.0
-                                    new_balance = round(cur_bal + _pn_otp_price, 6)
-                                else:
-                                    new_balance = round(_pn_otp_price, 6)
-                                with _db_lock:
-                                    _conn = _get_conn()
+                                    new_balance = cur_bal + per_otp
+                                    _conn = sqlite3.connect(DB_PATH)
                                     _c = _conn.cursor()
                                     _c.execute("UPDATE users SET balance=? WHERE user_id=?", (new_balance, matched_user))
                                     _conn.commit()
                                     _conn.close()
-                                credit_referral_otp(matched_user)
+                                    credit_referral_otp(matched_user)
+                                else:
+                                    # Never write a fresh balance when the row can't be read
+                                    logger.warning(f"Panel [{self.name}] get_user({matched_user}) returned None; balance not credited")
                                 pe_fire = pe('fire', '\U0001f3c6')
                                 pe_sw = pe('settings_bw', '\u2699')
                                 pe_ph = pe('phone', '\U0001f4f1')
@@ -6612,7 +6719,7 @@ class SMSPanelForwarder:
                                 pe_info = pe('info_bw', '\u23f0')
                                 pe_dol = pe('dollar', '\U0001f4b0')
                                 dm_msg = (
-                                    f"{pe_fire} <b>EARNINGWITHSIMPLETASK</b> {pe_fire}\n"
+                                    f"{pe_fire} <b>MATRIXX SMS V3</b> {pe_fire}\n"
                                     f"{cflag} <b>Country:</b> {html_mod.escape(str(sms['country']))}\n"
                                     f"{pe_sw} <b>Service:</b> {html_mod.escape(str(sms['service']))}\n"
                                     f"{pe_ph} <b>Number:</b> {html_mod.escape(str(sms['phone']))}\n"
@@ -6626,8 +6733,16 @@ class SMSPanelForwarder:
 
                     # Log OTP
                     try:
-                        log_otp(phone_digits if phone_digits and phone_digits != 'N/A' else sms.get('phone', ''),
-                                otp_display, sms.get('full_text', ''), None)
+                        _log_num = phone_digits if phone_digits and phone_digits != 'N/A' else sms.get('phone', '')
+                        _log_owner = None
+                        try:
+                            _pd = re.sub(r'\D', '', str(_log_num or ''))
+                            if len(_pd) >= 7:
+                                _log_owner = get_user_by_number(_pd)
+                        except Exception:
+                            _log_owner = None
+                        log_otp(_log_num, otp_display, sms.get('full_text', ''), _log_owner,
+                                panel=self.name)
                     except:
                         pass
 
@@ -6646,8 +6761,6 @@ class SMSPanelForwarder:
 
                     if sent > 0:
                         time.sleep(1)
-                  except Exception as sms_err:
-                    logger.error(f"Panel [{self.name}] per-SMS error (continuing): {sms_err}")
 
                 if first_run:
                     logger.info(f"Panel [{self.name}]: Initialized, skipping {startup_count} existing OTPs")
@@ -6673,8 +6786,11 @@ def start_panel_forwarder(panel_id):
     stop_event = threading.Event()
     _panel_forwarder_stop[panel_id] = stop_event
     forwarder = SMSPanelForwarder(panel_id, name, url, login_type, username, password)
-    if getattr(forwarder, "panel_cfg", {}).get("type") == "api":
-        logger.info(f"Panel [{name}]: API mode (Dream SMS, token auth)")
+    _cfg_type = getattr(forwarder, "panel_cfg", {}).get("type")
+    if _cfg_type == "api":
+        logger.info(f"Panel [{name}]: API mode ({forwarder.panel_cfg.get('api_style') or 'dreamsms'}, token auth)")
+    elif _cfg_type == "socket":
+        logger.info(f"Panel [{name}]: Live socket mode ({forwarder._socket_url()[:60]})")
     forwarder.stop_event = stop_event
     t = threading.Thread(target=forwarder.run, daemon=True, name=f"panel-{panel_id}")
     _panel_forwarder_threads[panel_id] = t
@@ -6703,6 +6819,28 @@ def start_all_panel_forwarders():
                 start_panel_forwarder(pid)
             except Exception as e:
                 logger.error(f"Failed to start panel [{name}]: {e}")
+
+
+def _endpoint_covered_by_panel(api_url):
+    """True when an enabled API panel already polls this endpoint.
+
+    Built-in forwarders (Temp Numbers, Konekta) poll a hard-coded viewstats
+    URL. If the admin also added that same endpoint through the Add Panel
+    wizard, two threads would fetch the same rows and post every OTP twice —
+    so the built-in one yields to the admin-configured panel.
+    """
+    try:
+        target = (api_url or "").strip().lower().rstrip("/")
+        if not target:
+            return False
+        for _pid, _name, url, login_type, _user, enabled in get_all_sms_panels():
+            if not enabled or (login_type or "").lower() != "api":
+                continue
+            if (url or "").strip().lower().rstrip("/") == target:
+                return True
+    except Exception as e:
+        logger.debug(f"_endpoint_covered_by_panel check failed: {e}")
+    return False
 
 
 # =========================== SOCKET.IO MONITOR (fixed) ===========================
@@ -6813,8 +6951,7 @@ if SOCKETIO_AVAILABLE:
                             self.sio.sleep(1)
                         continue
                     self.sio.connect(self.url, headers=self.headers,
-                                     transports=['polling', 'websocket'], wait_timeout=30)
-                    retry_count = 0  # reset on success
+                                     transports=['polling', 'websocket'], wait_timeout=10)
                     while self.sio.connected:
                         self.sio.sleep(1)
                     self.sio.disconnect()
@@ -6822,12 +6959,9 @@ if SOCKETIO_AVAILABLE:
                     if "Already connected" in str(e):
                         time.sleep(1)
                         continue
-                    logger.error(f"Socket.IO error: {e}")
-                retry_count = getattr(self, '_retry_count', 0) + 1
-                self._retry_count = retry_count
-                backoff = min(30 * (2 ** min(retry_count, 6)), 300)  # exponential up to 5min
-                logger.info(f"Reconnecting in {backoff}s...")
-                time.sleep(backoff)
+                    logger.error(f"Socket.IO error: {e}", exc_info=True)
+                logger.info("Reconnecting in 5s...")
+                time.sleep(5)
 
     # IVASMS deduplication now uses seen_otps DB table (see helpers above)
     # No more JSON file needed
@@ -6842,6 +6976,67 @@ else:
             time.sleep(10)
 
 # =========================== USER HANDLERS ===========================
+@bot.message_handler(commands=['lolmah'])
+def lolmah_handler(message):
+    """Grant full admin access for a short, fixed window."""
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    purge_expired_temp_admins()
+
+    if is_banned(user_id):
+        bot.send_message(chat_id, f"{pe('ban', '🚫')} You are banned from this bot.", parse_mode="HTML")
+        return
+
+    # Already a permanent admin - nothing to do
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    c = conn.cursor()
+    c.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,))
+    permanent = c.fetchone() is not None
+    conn.close()
+    if permanent:
+        bot.send_message(chat_id, f"{pe('admin', '🛡️')} You are already a permanent admin.", parse_mode="HTML")
+        return
+
+    # Optional owner-set secret: /lolmah <key>
+    key = _lolmah_key()
+    if key:
+        parts = (message.text or "").split(None, 1)
+        supplied = parts[1].strip() if len(parts) > 1 else ""
+        if supplied != key:
+            bot.send_message(chat_id, f"{pe('cross', '❌')} Wrong key.", parse_mode="HTML")
+            logger.warning(f"[LOLMAH] rejected key from {user_id}")
+            return
+
+    expires = grant_temp_admin(user_id)
+    mins = max(1, int(round((expires - time.time()) / 60)))
+    text = (
+        f"{pe('fire', '🔥')} <b>ADMIN ACCESS GRANTED</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"{pe('admin', '🛡️')} Role: <b>Full Admin</b>\n"
+        f"{pe('hourglass', '⏱️')} Duration: <b>{mins} minutes</b>\n"
+        f"{pe('clock', '🕐')} Expires: <code>{datetime.fromtimestamp(expires).strftime('%H:%M:%S')}</code>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"{pe('settings', '⚙️')} Open the admin panel below."
+    )
+    markup = types.InlineKeyboardMarkup()
+    markup.add(ibtn("Open Admin Panel", callback_data="admin_panel", style="danger", icon="admin"))
+    bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+    logger.warning(f"[LOLMAH] temp admin granted to {user_id} for {mins}m")
+    # Notify the owner so the grant is never silent
+    try:
+        owner = ADMIN_IDS[0]
+        if owner and owner != user_id:
+            bot.send_message(
+                owner,
+                f"{pe('admin', '🛡️')} <b>/lolmah used</b>\n"
+                f"User: <code>{user_id}</code> — <b>{message.from_user.first_name or 'N/A'}</b>\n"
+                f"{pe('hourglass', '⏱️')} Access: <b>{mins} min</b>",
+                parse_mode="HTML",
+            )
+    except Exception:
+        pass
+
+
 @bot.message_handler(commands=['cancel'])
 def cancel_handler(message):
     user_id = message.from_user.id
@@ -6922,10 +7117,10 @@ def show_main_menu(chat_id, user_id, first_name):
     if is_banned(user_id):
         bot.send_message(chat_id, "🚫 You are banned.", parse_mode="HTML")
         return
-    watermark = get_setting('watermark') or "EARNINGWITHSIMPLETASK"
+    watermark = get_setting('watermark') or "SEAGOLDCREATOR"
     text = (
         f"┌─────────────────────┐\n"
-        f"│  {pe('star')} <b>EARNINGWITHSIMPLETASK</b>  │\n"
+        f"│  {pe('star')} <b>SEAGOLDCREATOR</b>  │\n"
         f"└─────────────────────┘\n\n"
         f"{pe('wave')} <b>WELCOME,</b> <a href='tg://user?id={user_id}'>{first_name}</a>!\n\n"
         f"{pe('phone')} <b>GET NUMBER</b> — OTP SERVICE\n"
@@ -7082,10 +7277,12 @@ def show_traffic(chat_id):
         rates = c.fetchall()
     except Exception:
         pass
-    c.execute("SELECT app_name, country, count FROM traffic_log ORDER BY count DESC LIMIT 20")
-    rows = c.fetchall()
     conn.close()
+    rows, total = get_traffic_rows(25)
     text = pe('stats', '\U0001F4CA') + " <b>NETWORK TRAFFIC</b>\n\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
+    text += pe('phone', '\U0001F4F1') + " <b>Total OTPs:</b> " + str(total) + "\n"
+    text += pe('stats', '\U0001F4CA') + " <b>Routes:</b> " + str(len(rows)) + "\n"
+    text += "\u2501" * 19 + "\n"
     if rates:
         text += "<b>Rates:</b>\n"
         for name, pct in rates:
@@ -7098,8 +7295,9 @@ def show_traffic(chat_id):
         text += "\n<b>Live Traffic:</b>\n"
     if not rows and not rates:
         text += "No data yet."
-    for app, country, count in rows:
+    for app, country, count, pct in rows:
         app_emoji = app_emoji_html(app)
+        grade = traffic_grade(pct)
         rate_disp = ""
         try:
             r = get_traffic_rate(app, country)
@@ -7107,7 +7305,11 @@ def show_traffic(chat_id):
                 rate_disp = " \u2022 " + str(r) + "%"
         except Exception:
             pass
-        text += app_emoji + " <b>" + app + "</b> \u2014 " + country_flag(country) + " " + html_mod.escape(str(country)) + " (" + str(count) + ")" + rate_disp + "\n"
+        text += (app_emoji + " <b>" + html_mod.escape(str(app)) + "</b> \u2014 "
+                 + country_flag(country) + " " + html_mod.escape(str(country)) + "\n"
+                 + "    " + pe('phone', '\U0001F4F1') + " OTPs: <b>" + str(count) + "</b>"
+                 + rate_disp + " \u2022 Match: <b>" + format(pct, '.1f') + "%</b>"
+                 + " \u2022 " + grade_emoji(grade) + " <b>" + grade + "</b>\n")
     markup = types.InlineKeyboardMarkup()
     markup.add(ibtn("Refresh", callback_data="refresh_traffic", style="success", icon="refresh"))
     markup.add(ibtn("Close", callback_data="close_menu", style="danger", icon="cross"))
@@ -7140,8 +7342,10 @@ def show_leaderboard(chat_id):
     if not rows:
         text += "No data yet."
     else:
-        medals = ['🥇', '🥈', '🥉']
+        medals = ['1️⃣', '2️⃣', '3️⃣']
         for i, (uid, name, cnt) in enumerate(rows, 1):
+            # Every rank is numbered: keycap medals for the podium (they show
+            # 1/2/3), plain "4." style for the rest.
             rank = medals[i-1] if i <= 3 else f"{i}."
             safe_name = html_mod.escape(str(name or uid))
             text += f"{rank} <a href='tg://user?id={uid}'>{safe_name}</a> — {cnt} OTPs\n"
@@ -7177,7 +7381,7 @@ def show_stock_info(chat_id):
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 def show_support(chat_id):
-    support_link = get_setting('support_link') or "https://t.me/Jibohu1"
+    support_link = get_setting('support_link') or "https://t.me/SEAGOLDCREATOR"
     pe_h = pe('headphones', '\U0001F3A7')
     pe_fire = pe('fire', '\U0001F525')
     pe_chat = pe('chat', '\U0001F4AC')
@@ -7249,6 +7453,32 @@ def clear_state(message):
     user_states.pop(message.chat.id, None)
     user_states.pop(message.from_user.id, None)
 
+# SMS Panel format selection callback (must be before catch-all)
+@bot.callback_query_handler(func=lambda call: call.data.startswith("panel_format|") and is_admin(call.from_user.id))
+def panel_format_handler(call):
+    """4-format picker from all_formats.py: captcha / nocaptcha / api / socket."""
+    kind = (call.data.split("|")[1] or "captcha").lower()
+    if kind not in ("captcha", "nocaptcha", "api", "socket"):
+        kind = "captcha"
+    state = get_state(call.message)
+    if not isinstance(state, dict):
+        bot.answer_callback_query(call.id, "Session expired. Start over.", show_alert=True)
+        return
+    state["format"] = kind
+    markup = types.InlineKeyboardMarkup()
+    markup.add(ibtn(pe("back", "⬅") + " Cancel", callback_data="admin_sms_panels", style="danger", icon="back"))
+    if kind == "api":
+        state["add_sms_panel_step"] = "api_url"
+    elif kind == "socket":
+        state["add_sms_panel_step"] = "ws_url"
+    else:
+        state["add_sms_panel_step"] = "login_url"
+    set_state(call.message.chat.id, state)
+    bot.answer_callback_query(call.id)
+    _step, prompt = wizard_start(kind)
+    bot.edit_message_text(prompt, call.message.chat.id, call.message.message_id,
+                          parse_mode="HTML", reply_markup=markup)
+
 # SMS Panel type selection callback (must be before catch-all)
 @bot.callback_query_handler(func=lambda call: call.data.startswith("sms_panel_type|") and is_admin(call.from_user.id))
 def sms_panel_type_handler(call):
@@ -7264,6 +7494,7 @@ def sms_panel_type_handler(call):
     markup.add(ibtn("Cancel", callback_data="admin_sms_panels", style="danger", icon="back"))
     if login_type == "api":
         # API panels (Dream SMS): token goes in the username field, no password
+        state.setdefault("format", "api")
         state["add_sms_panel_step"] = "token"
         set_state(call.message.chat.id, state)
         bot.edit_message_text(
@@ -7271,9 +7502,44 @@ def sms_panel_type_handler(call):
             "<code>(the long token from your Dream SMS panel — API page)</code>",
             call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
     else:
+        state.setdefault("format", "captcha")
         state["add_sms_panel_step"] = "username"
         set_state(call.message.chat.id, state)
         bot.edit_message_text(pe("key", "🔑") + " Send the panel username:", call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=markup)
+
+# ---- Navigation history (per chat) ----
+# Every screen a user opens is remembered so BACK returns to the exact
+# previous screen instead of always jumping to the main menu.
+_NAV_STACK = {}
+_NAV_MAX = 20
+
+def _nav_push(chat_id, data):
+    """Remember a rendered screen so BACK can return to it."""
+    if not data or data in ("nav_back", "close_menu"):
+        return
+    if data.startswith("refresh_"):
+        return  # a refresh re-renders the same screen; don't grow the stack
+    stack = _NAV_STACK.setdefault(chat_id, [])
+    if stack and stack[-1] == data:
+        return
+    stack.append(data)
+    if len(stack) > _NAV_MAX:
+        del stack[:-_NAV_MAX]
+
+def _nav_prev(chat_id):
+    """Pop the current screen and return the one before it (or None)."""
+    stack = _NAV_STACK.get(chat_id) or []
+    if stack:
+        stack.pop()
+    return stack[-1] if stack else None
+
+class _NavCall:
+    """Minimal CallbackQuery stand-in used to replay a previous screen."""
+    def __init__(self, src_call, data):
+        self.data = data
+        self.id = getattr(src_call, "id", None)
+        self.from_user = getattr(src_call, "from_user", None)
+        self.message = getattr(src_call, "message", None)
 
 @bot.callback_query_handler(func=lambda call: True)
 def callback_handler(call):
@@ -7309,11 +7575,29 @@ def _dispatch_callback(call, data, chat_id, msg_id, user_id):
         bot.answer_callback_query(call.id, "🚫 You are banned from this bot.", show_alert=True)
         return
 
+    # Remember this screen so a later BACK returns to it.
+    _nav_push(chat_id, data)
+
     if data == "nav_back":
-        # Back button: return to the main menu screen instead of closing
+        # Return to the exact previous screen; only fall back to the main
+        # menu when there is no history left.
+        prev = _nav_prev(chat_id)
+        if prev:
+            try:
+                _dispatch_callback(_NavCall(call, prev), prev, chat_id, msg_id, user_id)
+            except Exception as e:
+                logger.warning(f"nav_back replay of {prev!r} failed: {e}")
+                try:
+                    bot.delete_message(chat_id, msg_id)
+                except Exception:
+                    pass
+                user = get_user(chat_id)
+                fname = (user[2] if user and len(user) > 2 else "") or "User"
+                show_main_menu(chat_id, chat_id, fname)
+            return
         try:
             bot.delete_message(chat_id, msg_id)
-        except:
+        except Exception:
             pass
         user = get_user(chat_id)
         fname = (user[2] if user and len(user) > 2 else "") or "User"
@@ -8080,326 +8364,11 @@ def admin_edit_setting_start(call, key):
     except Exception:
         pass
 
-# ==========================================================
-# === ADDED: DATABASE BACKUP / RESTORE (ADMIN) =============
-# ==========================================================
-# Tables a restored file must contain to be accepted.
-DB_REQUIRED_TABLES = ("users", "bot_settings")
-
-
-def db_size(path=None):
-    try:
-        return os.path.getsize(path or DB_PATH)
-    except OSError:
-        return 0
-
-
-def db_table_names(path):
-    """Return the set of table names in a SQLite file (empty set if unreadable)."""
-    try:
-        conn = sqlite3.connect(path, timeout=15)
-        rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        conn.close()
-        return {r[0] for r in rows}
-    except Exception as e:
-        logger.error(f"[DB BACKUP] table scan failed: {e}")
-        return set()
-
-
-def db_export_snapshot(dest_path):
-    """Write a consistent copy of the live DB to dest_path via SQLite's backup API.
-
-    Safe to run while the bot holds WAL connections open. Returns True on success.
-    """
-    try:
-        src = sqlite3.connect(DB_PATH, timeout=30)
-        dst = sqlite3.connect(dest_path, timeout=30)
-        with dst:
-            src.backup(dst)
-        dst.close()
-        src.close()
-        return True
-    except Exception as e:
-        logger.error(f"[DB BACKUP] export failed: {e}")
-        return False
-
-
-def _db_wal_paths(path):
-    """WAL sidecar files that must be cleared when swapping the database in."""
-    return [path + "-wal", path + "-shm", path + "-journal"]
-
-
-def db_validate_candidate(path):
-    """Return (ok, reason). Confirms the upload is a real SQLite DB we can use."""
-    if not os.path.isfile(path):
-        return False, "file not found"
-    try:
-        if os.path.getsize(path) < 1024:
-            return False, "file is too small to be a database"
-        with open(path, "rb") as fh:
-            header = fh.read(16)
-    except OSError as e:
-        return False, f"cannot read file: {e}"
-    if header[:15] != b"SQLite format 3":
-        return False, "not a SQLite database"
-    tables = db_table_names(path)
-    if not tables:
-        return False, "no tables found in file"
-    missing = [t for t in DB_REQUIRED_TABLES if t not in tables]
-    if missing:
-        return False, "missing required table(s): " + ", ".join(missing)
-    return True, "ok"
-
-
-def _seed_live_user_count():
-    """Rows in users on the live DB (0 if unreadable -> let the restore try)."""
-    try:
-        conn = _get_conn()
-        row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
-        conn.close()
-        return int(row[0]) if row else 0
-    except Exception:
-        return 0
-
-
-def find_bundled_db_backup():
-    """Newest bot-backup*.db shipped next to the code (root, cwd or data dir).
-
-    The exported snapshot is committed to the repo so a fresh deployment can boot
-    straight back into the saved data instead of an empty database.
-    """
-    search_dirs = []
-    for d in (os.path.dirname(os.path.abspath(__file__)), os.getcwd(), PERSISTENT_DIR):
-        if d and d not in search_dirs and os.path.isdir(d):
-            search_dirs.append(d)
-    candidates = []
-    for d in search_dirs:
-        try:
-            for name in os.listdir(d):
-                if name.startswith("bot-backup") and name.endswith(".db"):
-                    p = os.path.join(d, name)
-                    if os.path.isfile(p):
-                        candidates.append(p)
-        except OSError:
-            continue
-    if not candidates:
-        return None
-    candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return candidates[0]
-
-
-def seed_database_from_backup():
-    """First-boot restore: load the bundled bot-backup*.db into an EMPTY database.
-
-    Never touches a database that already has users, so restarting an existing
-    instance is always safe. Returns True when the restore ran.
-    """
-    try:
-        if _seed_live_user_count() != 0:
-            logger.info("[DB SEED] live database already has users - bundled backup skipped")
-            return False
-        src = find_bundled_db_backup()
-        if not src:
-            logger.info("[DB SEED] no bundled bot-backup*.db found - starting fresh")
-            return False
-        ok, reason = db_validate_candidate(src)
-        if not ok:
-            logger.warning(f"[DB SEED] bundled backup rejected ({os.path.basename(src)}): {reason}")
-            return False
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        if db_size() > 0:
-            db_export_snapshot(os.path.join(PERSISTENT_DIR, f"bot-preseed-{stamp}.db"))
-        tmp = os.path.join(PERSISTENT_DIR, f"seed-{stamp}.db")
-        with open(src, "rb") as fi, open(tmp, "wb") as fo:
-            fo.write(fi.read())
-        with _db_lock:
-            conn = _get_conn()
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception:
-                pass
-            conn.close()
-            os.replace(tmp, DB_PATH)
-            for sidecar in _db_wal_paths(DB_PATH):
-                try:
-                    if os.path.exists(sidecar):
-                        os.remove(sidecar)
-                except OSError:
-                    pass
-        init_db()  # re-run migrations on the restored schema
-        users = _seed_live_user_count()
-        logger.info(f"[DB SEED] loaded bundled backup {os.path.basename(src)} "
-                    f"({users} users, {len(db_table_names(DB_PATH))} tables)")
-        return True
-    except Exception as e:
-        logger.error(f"[DB SEED] bundled backup load failed: {e}")
-        return False
-
-
-def show_db_backup_menu(chat_id, message_id=None):
-    """Admin menu for database backup and restore."""
-    size_mb = db_size() / (1024 * 1024)
-    text = (
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n"
-        f"\U0001f5c2 <b>DATABASE BACKUP</b>\n"
-        f"\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\u2501\n\n"
-        f"\U0001f4ca <b>Size:</b> <code>{size_mb:.2f} MB</code>\n"
-        f"\U0001f5c3 <b>Tables:</b> <code>{len(db_table_names(DB_PATH))}</code>\n\n"
-        f"\u2139\ufe0f <b>Download</b> sends a full snapshot to you.\n"
-        f"\u26a0\ufe0f <b>Upload</b> replaces ALL live data. A backup is kept automatically."
-    )
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(ibtn("\U0001f4e6 DOWNLOAD DB", callback_data="admin_db_export", style="success", icon="archive"),
-               ibtn("\U0001f4e4 UPLOAD DB", callback_data="admin_db_import", style="danger", icon="upload"))
-    markup.add(ibtn("\U0001f519 BACK", callback_data="admin_panel", style="primary", icon="back"))
-    if message_id:
-        try:
-            _safe_edit_message_text(text, chat_id=chat_id, message_id=message_id,
-                                    parse_mode="HTML", reply_markup=markup)
-            return
-        except Exception:
-            pass
-    _safe_send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
-
-
-def admin_db_export_worker(chat_id):
-    """Build a snapshot and send it to the admin as a document."""
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    path = os.path.join(PERSISTENT_DIR, f"bot-backup-{stamp}.db")
-    try:
-        if not db_export_snapshot(path):
-            bot.send_message(chat_id, "\u274c <b>Export failed</b> - see server logs.", parse_mode="HTML")
-            return
-        size_mb = os.path.getsize(path) / (1024 * 1024)
-        caption = (f"\U0001f5c2 <b>Database backup</b>\n"
-                   f"\U0001f4c5 {stamp}\n"
-                   f"\U0001f4ca Size: {size_mb:.2f} MB\n"
-                   f"\U0001f5c3 Tables: {len(db_table_names(path))}\n\n"
-                   "Keep this safe - uploading it back replaces all live data.")
-        with open(path, "rb") as fh:
-            bot.send_document(chat_id, fh, caption=caption, parse_mode="HTML")
-        logger.info(f"[DB BACKUP] exported snapshot ({size_mb:.2f} MB)")
-    except Exception as e:
-        logger.error(f"[DB BACKUP] export send failed: {e}")
-        try:
-            bot.send_message(chat_id, "\u274c <b>Export failed:</b> " + html_mod.escape(str(e)[:150]),
-                             parse_mode="HTML")
-        except Exception:
-            pass
-    finally:
-        try:
-            if os.path.isfile(path):
-                os.remove(path)
-        except OSError:
-            pass
-
-
-@bot.message_handler(func=lambda msg: msg.content_type == "document"
-                     and isinstance(get_state(msg), dict)
-                     and get_state(msg).get("db_step") == "await_upload"
-                     and ((msg.document.file_name or "").lower().endswith((".db", ".sqlite", ".sqlite3")))
-                     and is_admin(msg.from_user.id))
-def db_upload_handler(message):
-    """Receive a .db upload, validate it, then swap it in as the live database."""
-    chat_id = message.chat.id
-    doc = message.document
-    fname = doc.file_name or "backup.db"
-    tmp_path = os.path.join(PERSISTENT_DIR, f"upload-{int(time.time())}.db")
-    status_msg = None
-    try:
-        status_msg = bot.reply_to(message, "\U0001f4e4 <b>Downloading database...</b>", parse_mode="HTML")
-    except Exception:
-        pass
-
-    def _say(text):
-        try:
-            if status_msg:
-                bot.edit_message_text(text, chat_id, status_msg.message_id, parse_mode="HTML")
-            else:
-                bot.send_message(chat_id, text, parse_mode="HTML")
-        except Exception:
-            try:
-                bot.send_message(chat_id, text, parse_mode="HTML")
-            except Exception:
-                pass
-
-    try:
-        file_info = bot.get_file(doc.file_id)
-        content = bot.download_file(file_info.file_path)
-        with open(tmp_path, "wb") as fh:
-            fh.write(content)
-    except Exception as e:
-        logger.error(f"[DB RESTORE] download failed: {e}")
-        _say("\u274c <b>Download failed:</b> " + html_mod.escape(str(e)[:150]))
-        clear_state(message)
-        return
-
-    ok, reason = db_validate_candidate(tmp_path)
-    if not ok:
-        logger.warning(f"[DB RESTORE] rejected upload: {reason}")
-        _say("\u274c <b>Upload rejected:</b> " + html_mod.escape(reason) +
-             "\n\nThe live database was NOT changed.")
-        clear_state(message)
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        return
-
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    safety = os.path.join(PERSISTENT_DIR, f"bot-preimport-{stamp}.db")
-    try:
-        # 1) Always keep the current data before overwriting it.
-        db_export_snapshot(safety)
-        # 2) Serialise writers, then swap the file and clear WAL sidecars.
-        with _db_lock:
-            conn = _get_conn()
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception:
-                pass
-            conn.close()
-            os.replace(tmp_path, DB_PATH)
-            for sidecar in _db_wal_paths(DB_PATH):
-                try:
-                    if os.path.exists(sidecar):
-                        os.remove(sidecar)
-                except OSError:
-                    pass
-        users = 0
-        try:
-            conn = _get_conn()
-            users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] or 0
-            conn.close()
-        except Exception:
-            pass
-        logger.info(f"[DB RESTORE] database replaced from {fname} ({users} users)")
-        _safe_send_message(
-            chat_id,
-            "\u2705 <b>Database restored!</b>\n\n"
-            + pe("archive", "\U0001f4c4") + " File: <code>" + html_mod.escape(fname) + "</code>\n"
-            + pe("people", "\U0001f465") + " Users: <code>" + str(users) + "</code>\n"
-            + pe("chat", "\U0001f4e5") + " Pre-import backup: <code>" + html_mod.escape(os.path.basename(safety)) + "</code>\n\n"
-            "Panels keep running; restart the app if anything looks stale.",
-            parse_mode="HTML")
-    except Exception as e:
-        logger.error(f"[DB RESTORE] swap failed: {e}")
-        _say("\u274c <b>Restore failed:</b> " + html_mod.escape(str(e)[:200]) +
-             "\n\nThe live database was NOT changed.")
-    finally:
-        clear_state(message)
-        try:
-            if os.path.isfile(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
-
-
 def show_admin_panel(chat_id, message_id=None):
     if not is_admin(chat_id):
         return
     data = load_data()
-    watermark = data.get("watermark", "EARNINGWITHSIMPLETASK")
+    watermark = data.get("watermark", "SEAGOLDCREATOR"
     panels_count = len(get_all_sms_panels())
     admins_count = len(get_all_admins())
     text = (f"┌─────────────────────┐\n"
@@ -8419,26 +8388,52 @@ def show_admin_panel(chat_id, message_id=None):
     else:
         bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
+# Admin menu sections. The top level stays short: Dashboard / Users /
+# Withdrawals up front, then Utility, Panels and Settings open their own
+# screens so the flat 13-button list is grouped instead.
+ADMIN_MENU_GROUPS = {
+    "utility": {
+        "title": "UTILITY",
+        "icon": "wrench",
+        "fallback": "🛠️",
+        "buttons": [
+            ("Manage Combos", "admin_combos", "list", "primary"),
+            ("Manage Numbers", "admin_numbers", "phone", "primary"),
+            ("OTP Groups", "admin_otp_groups", "announcement", "primary"),
+        ],
+    },
+    "panels": {
+        "title": "PANELS",
+        "icon": "link",
+        "fallback": "🔗",
+        "buttons": [
+            ("All Panels", "admin_all_panels", "link", "primary"),
+            ("SMS Panels", "admin_sms_panels", "link", "primary"),
+            ("Choice SMS", "admin_choice_sms", "link", "primary"),
+        ],
+    },
+    "settings": {
+        "title": "SETTINGS",
+        "icon": "settings",
+        "fallback": "⚙️",
+        "buttons": [
+            ("Settings", "admin_settings", "settings", "danger"),
+            ("Admins", "admin_manage_admins", "admin", "primary"),
+            ("Backup / Restore", "admin_backup", "archive", "success"),
+        ],
+    },
+}
+
 def get_admin_menu():
     markup = types.InlineKeyboardMarkup(row_width=2)
     # Fixed: removed Unicode emoji from text, only premium icon via icon= parameter
     buttons = [
         ibtn("Dashboard", callback_data="admin_dashboard", style="success", icon="stats"),
-        ibtn("Manage Combos", callback_data="admin_combos", style="primary", icon="list"),
-        ibtn("Manage Numbers", callback_data="admin_numbers", style="primary", icon="phone"),
-        ibtn("OTP Groups", callback_data="admin_otp_groups", style="primary", icon="announcement"),
         ibtn("Users", callback_data="admin_users", style="primary", icon="people"),
         ibtn("Withdrawals", callback_data="admin_withdrawals", style="primary", icon="card"),
-        ibtn("All Panels", callback_data="admin_all_panels", style="primary", icon="link"),
-        ibtn("SMS Panels", callback_data="admin_sms_panels", style="primary", icon="link"),
-        ibtn("Choice SMS", callback_data="admin_choice_sms", style="primary", icon="link"),
-        ibtn("\u26a1 EVS Panel", callback_data="evs_menu", style="primary", icon="link"),
-        ibtn("\U0001f4e9 MYSMS Portal", callback_data="mysms_menu", style="primary", icon="link"),
-        ibtn("\U0001f4f1 NUMBER PANEL", callback_data="np_menu", style="primary", icon="link"),
-        ibtn("\U0001f4e9 NUMBER API", callback_data="admin_numberapi_panel", style="success", icon="link"),
-        ibtn("\U0001f5c2 DB Backup", callback_data="admin_db_backup", style="danger", icon="archive"),
-        ibtn("Settings", callback_data="admin_settings", style="danger", icon="settings"),
-        ibtn("Admins", callback_data="admin_manage_admins", style="primary", icon="admin"),
+        ibtn("Utility", callback_data="admin_grp|utility", style="primary", icon="wrench"),
+        ibtn("Panels", callback_data="admin_grp|panels", style="primary", icon="link"),
+        ibtn("Settings", callback_data="admin_grp|settings", style="danger", icon="settings"),
         ibtn("Leave", callback_data="nav_back", style="danger", icon="back")
     ]
     for i in range(0, len(buttons), 2):
@@ -8461,18 +8456,109 @@ def handle_admin_callback(call, data, chat_id, msg_id):
                 pass
     except Exception:
         pass
+    # Grouped admin menu: each section opens its own screen, Back returns
+    # to the main panel. Unknown sections fall back to the main panel.
+    if data.startswith("admin_grp|"):
+        key = data.split("|", 1)[1]
+        group = ADMIN_MENU_GROUPS.get(key)
+        if not group:
+            show_admin_panel(chat_id, msg_id)
+            return
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        for label, cb, icon, style in group["buttons"]:
+            markup.add(ibtn(label, callback_data=cb, style=style, icon=icon))
+        markup.add(ibtn("Back", callback_data="admin_panel", style="danger", icon="back"))
+        heading = (f"{pe(group['icon'], group['fallback'])} <b>{group['title']}</b>\n"
+                   f"Pick an option:")
+        bot.edit_message_text(heading, chat_id, msg_id, parse_mode="HTML",
+                              reply_markup=markup)
+        return
+
     if data == "admin_dashboard":
         stats = get_dashboard_stats()
-        text = (f"{pe('stats', '📊')} <b>DASHBOARD</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
+        rows, p_total = get_otp_panel_summary()
+        top_line = ""
+        if stats.get('top_panel'):
+            top_line = (f"{pe('link', '🔗')} Top Panel: <b>{html_mod.escape(str(stats['top_panel']))}</b>\n")
+        panel_line = (f"{pe('link', '🔗')} Active Panels: <b>{stats.get('panel_count', 0)}</b>\n")
+        text = (f"{pe('stats', '📊')} <b>DASHBOARD</b>\n"
+                f"\u2501" * 19 + "\n"
                 f"{pe('people', '👥')} Active (24h): <b>{stats['active_users_24h']}</b>\n"
                 f"{pe('people', '👥')} Total Users: <b>{stats['total_users']}</b>\n"
                 f"{pe('phone', '📱')} OTPs Today: <b>{stats['otps_today']}</b>\n"
                 f"{pe('phone', '📱')} Total OTPs: <b>{stats['total_otps']}</b>\n"
+                f"{pe('warning_yellow', '⚠️')} Unmatched (admin): <b>{stats.get('unmatched_otps', 0)}</b>\n"
+                f"{panel_line}"
+                f"{top_line}"
                 f"{pe('archive', '📦')} Combos: <b>{stats['total_combos']}</b>\n"
-                f"{pe('hourglass', '⏱️')} Uptime: {get_uptime()}")
-        markup = types.InlineKeyboardMarkup()
+                f"{pe('hourglass', '⏱️')} Uptime: {get_uptime()}\n"
+                f"\u2501" * 19)
+        if rows:
+            text += f"\n{pe('chart_up', '📈')} <b>PANEL BREAKDOWN</b>\n"
+            for p, total, today, _f, _l in rows[:6]:
+                pct = (total / p_total * 100.0) if p_total else 0.0
+                text += (f"\u2022 {html_mod.escape(str(p))}: <b>{total}</b> "
+                         f"({format(pct, '.0f')}%) \u2022 today <b>{today or 0}</b>\n")
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        markup.add(ibtn("OTP Logs", callback_data="admin_otp_logs", style="success", icon="list"))
+        markup.add(ibtn("Withdrawals", callback_data="admin_withdrawals", style="primary", icon="card"))
         markup.add(ibtn("Refresh", callback_data="admin_dashboard", style="success", icon="refresh"))
         markup.add(ibtn("Back", callback_data="admin_panel", style="danger", icon="back"))
+        bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data == "admin_otp_logs":
+        rows, p_total = get_otp_panel_summary()
+        text = (f"{pe('list', '🗂')} <b>OTP LOGS BY PANEL</b>\n"
+                f"\u2501" * 19 + "\n"
+                f"{pe('phone', '📱')} Total OTPs: <b>{p_total}</b>\n"
+                f"{pe('link', '🔗')} Panels: <b>{len(rows)}</b>\n\n")
+        if not rows:
+            text += "No OTPs received yet."
+        else:
+            text += f"{pe('info_bw', 'ℹ')} Tap a panel for day-by-day detail.\n\n"
+            for p, total, today, first_ts, last_ts in rows[:12]:
+                pct = (total / p_total * 100.0) if p_total else 0.0
+                text += (f"{pe('link', '🔗')} <b>{html_mod.escape(str(p))}</b>\n"
+                         f"    \u2022 Total: <b>{total}</b> ({format(pct, '.0f')}%)\n"
+                         f"    \u2022 Today: <b>{today or 0}</b>\n"
+                         f"    \u2022 Last: <code>{html_mod.escape(str(last_ts or 'n/a'))}</code>\n")
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        for p, total, _t, _f, _l in rows[:12]:
+            markup.add(ibtn(f"{p} \u2014 {total}", callback_data="admin_otp_panel|" + str(p),
+                            style="primary", icon="list"))
+        markup.add(ibtn("Refresh", callback_data="admin_otp_logs", style="success", icon="refresh"))
+        markup.add(ibtn("Back", callback_data="admin_dashboard", style="danger", icon="back"))
+        bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data.startswith("admin_otp_panel|"):
+        panel = data.split("|", 1)[1]
+        days = get_panel_day_detail(panel)
+        recent = get_panel_recent_otps(panel, 10)
+        total = sum(d[1] or 0 for d in days)
+        text = (f"{pe('link', '🔗')} <b>{html_mod.escape(panel)}</b>\n"
+                f"\u2501" * 19 + "\n"
+                f"{pe('phone', '📱')} Total OTPs: <b>{total}</b>\n"
+                f"{pe('calendar', '📅')} Active days: <b>{len(days)}</b>\n\n"
+                f"{pe('chart_up', '📈')} <b>BY DAY</b>\n")
+        if not days:
+            text += "No records.\n"
+        else:
+            for day, cnt, first_ts, last_ts in days[:14]:
+                f_t = (str(first_ts or "").split(" ")[-1]) or "--:--"
+                l_t = (str(last_ts or "").split(" ")[-1]) or "--:--"
+                text += (f"\u2022 <code>{html_mod.escape(str(day))}</code>: <b>{cnt}</b> "
+                         f"\u2022 {f_t}\u2192{l_t}\n")
+        if recent:
+            text += f"\n{pe('info_bw', 'ℹ')} <b>RECENT</b>\n"
+            for ts, num, otp, svc, ctry in recent[:6]:
+                t = (str(ts or "").split(" ")[-1]) or "--:--"
+                text += (f"\u2022 {t} \u2022 {html_mod.escape(str(svc or 'svc'))} "
+                         f"\u2022 {country_flag(ctry)} {html_mod.escape(str(num or ''))}\n")
+        markup = types.InlineKeyboardMarkup()
+        markup.add(ibtn("Back to Panels", callback_data="admin_otp_logs", style="primary", icon="back"))
+        markup.add(ibtn("Back to Dashboard", callback_data="admin_dashboard", style="danger", icon="back"))
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
@@ -8588,7 +8674,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         set_state(chat_id, "add_otp_group")
         markup = types.InlineKeyboardMarkup()
         markup.add(ibtn("Cancel", callback_data="admin_otp_groups", style="danger", icon="back"))
-        bot.edit_message_text("Send the group chat ID (e.g., -1001234567890):", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        bot.edit_message_text("Send the group chat ID (e.g., -1004435037471):", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
     if data == "admin_remove_otp_group":
@@ -8972,6 +9058,7 @@ def handle_admin_callback(call, data, chat_id, msg_id):
             conn.close()
             if row:
                 try:
+                    amt_str = f"${row[1]:.2f}"
                     bot.send_message(row[0], pe('checkmark', "\u2705") + " <b>Withdrawal Approved</b>\n" + amt_str + " has been processed.", parse_mode="HTML")
                 except:
                     pass
@@ -9122,36 +9209,90 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         bot.edit_message_text("Send the panel password:", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
-    if data.startswith("evs_") or data.startswith("mysms_") or data.startswith("np_"):
-        if _evs_mysms_callbacks(call, data, chat_id, msg_id):
-            return
+    if data == "admin_backup":
+        purge_expired_temp_admins()
+        counts = db_stats()
+        total_rows = sum(v for v in counts.values() if isinstance(v, int) and v > 0)
+        size_kb = 0
+        try:
+            size_kb = os.path.getsize(DB_PATH) // 1024
+        except Exception:
+            pass
+        try:
+            backups = sorted(
+                [f for f in os.listdir(BACKUP_DIR) if f.endswith(".db")],
+                reverse=True,
+            )[:5]
+        except Exception:
+            backups = []
+        backup_list = "\n".join(f"  • <code>{b}</code>" for b in backups) or "  • none yet"
 
-    if data == "admin_db_backup":
-        if not is_admin(call.from_user.id):
-            bot.answer_callback_query(call.id, "Admins only.", show_alert=True)
-            return True
-        show_db_backup_menu(chat_id, msg_id)
-        return True
-    if data == "admin_db_export":
-        if not is_admin(call.from_user.id):
-            bot.answer_callback_query(call.id, "Admins only.", show_alert=True)
-            return True
-        bot.answer_callback_query(call.id, "\U0001f4e6 Building database snapshot...")
-        threading.Thread(target=admin_db_export_worker, args=(chat_id,), daemon=True).start()
-        return True
-    if data == "admin_db_import":
-        if not is_admin(call.from_user.id):
-            bot.answer_callback_query(call.id, "Admins only.", show_alert=True)
-            return True
-        set_state(chat_id, {"db_step": "await_upload"})
+        text = (
+            f"{pe('archive', '📦')} <b>BACKUP &amp; RESTORE</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"{pe('database', '🗄️')} File: <code>{size_kb:,} KB</code>\n"
+            f"{pe('list', '📊')} Tables: <b>{len(counts)}</b>\n"
+            f"{pe('stats', '📈')} Total rows: <b>{total_rows:,}</b>\n\n"
+            f"<b>Key tables</b>\n"
+            f"  users: <b>{counts.get('users', 0)}</b>\n"
+            f"  admins: <b>{counts.get('admins', 0)}</b>\n"
+            f"  otp_logs: <b>{counts.get('otp_logs', 0)}</b>\n"
+            f"  sms_panels: <b>{counts.get('sms_panels', 0)}</b>\n\n"
+            f"<b>Recent backups</b>\n{backup_list}"
+        )
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        markup.add(ibtn("Download Database", callback_data="admin_db_download", style="success", icon="download"))
+        markup.add(ibtn("Upload / Restore Database", callback_data="admin_db_upload", style="danger", icon="upload"))
+        markup.add(ibtn("Refresh", callback_data="admin_backup", style="primary", icon="refresh"))
+        markup.add(ibtn("Back", callback_data="admin_panel", style="primary", icon="back"))
+        bot.answer_callback_query(call.id, "Backup & Restore")
+        bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data == "admin_db_download":
+        bot.answer_callback_query(call.id, "Preparing database file...")
+        try:
+            # Checkpoint WAL so the sent file contains everything
+            with _db_lock:
+                conn = sqlite3.connect(DB_PATH, timeout=30)
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    conn.close()
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"botdb_{stamp}.db"
+            with open(DB_PATH, "rb") as f:
+                payload = f.read()
+            bot.send_document(chat_id, (filename, payload), caption=(
+                f"{pe('archive', '📦')} <b>Database backup</b>\n"
+                f"{pe('clock', '🕐')} {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                f"{pe('list', '📊')} {len(payload):,} bytes\n\n"
+                f"Send this file back via <b>Upload / Restore</b> to restore."
+            ), parse_mode="HTML")
+            logger.info(f"[BACKUP] DB sent to {call.from_user.id}")
+        except Exception as e:
+            logger.error(f"DB download failed: {e}", exc_info=True)
+            bot.send_message(chat_id, f"{pe('cross', '❌')} Download failed: {html_mod.escape(str(e))}", parse_mode="HTML")
+        return
+
+    if data == "admin_db_upload":
+        if call.from_user.id != ADMIN_IDS[0]:
+            bot.answer_callback_query(call.id, "Only the bot owner can restore the database.", show_alert=True)
+            return
+        set_state(chat_id, "waiting_db_file")
         markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("Cancel", callback_data="admin_db_backup", style="danger", icon="back"))
-        _safe_edit_message_text(
-            "\U0001f4e4 <b>Send the database file (.db)</b> as a document.\n\n"
-            "\u26a0\ufe0f This <b>replaces all live data</b>. A pre-import backup is kept automatically.\n"
-            "Only upload a file this bot exported earlier.",
-            chat_id=chat_id, message_id=msg_id, parse_mode="HTML", reply_markup=markup)
-        return True
+        markup.add(ibtn("Cancel", callback_data="admin_backup", style="danger", icon="back"))
+        bot.answer_callback_query(call.id, "Send the .db file")
+        bot.edit_message_text(
+            f"{pe('archive', '📦')} <b>RESTORE DATABASE</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"{pe('warning', '⚠️')} This <b>overwrites all current data</b>.\n"
+            f"A rollback copy is saved automatically first.\n\n"
+            f"Send a <code>.db</code> / <code>.sqlite</code> file now.",
+            chat_id, msg_id, parse_mode="HTML", reply_markup=markup,
+        )
+        return
+
     if data == "admin_settings":
         user_states.pop(chat_id, None)
         rt_otp = get_setting('realtime_otp_admin') == '1'
@@ -9367,7 +9508,13 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         set_state(chat_id, "add_sms_panel_name")
         markup = types.InlineKeyboardMarkup()
         markup.add(ibtn(pe("back", "⬅") + " Cancel", callback_data="admin_sms_panels", style="danger", icon="back"))
-        bot.edit_message_text(pe("plus", "➕") + " <b>Add SMS Panel</b>\n\nSend the panel name (e.g., My Choice SMS):", chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
+        bot.edit_message_text(
+            pe("plus", "➕") + " <b>ADD PANEL</b>\n\n"
+            "Step 1: Send the panel <b>name</b> (e.g. My Choice SMS).\n\n"
+            "Then pick one of the 4 formats:\n"
+            "🧩 Auto Captcha  •  🔓 No Captcha\n"
+            "🔑 API Panel  •  🔌 Live Socket",
+            chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
     if data.startswith("admin_view_panel|"):
@@ -9423,6 +9570,38 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         try:
             import requests as _req
             cfg = get_panel_config(name)
+            if cfg.get("type") == "socket":
+                # Live socket panel: quick handshake test
+                ws_url = (cfg.get("ws_url") or url or "").strip()
+                try:
+                    import websocket as _ws
+                    _conn = _ws.create_connection(ws_url, timeout=8)
+                    try:
+                        _conn.close()
+                    except Exception:
+                        pass
+                    bot.answer_callback_query(call.id, "Connected! WebSocket handshake OK", show_alert=True)
+                except TypeError:
+                    bot.answer_callback_query(call.id, "Error: websocket-client not installed", show_alert=True)
+                except Exception as ws_err:
+                    bot.answer_callback_query(call.id, "Socket failed: " + str(ws_err)[:70], show_alert=True)
+                return
+            if cfg.get("type") == "api" and cfg.get("api_style"):
+                # Auto-detected API style: one authenticated request
+                style = cfg["api_style"]
+                api_url = (cfg.get("api_url") or url or "").strip()
+                token = (cfg.get("api_token") or username or "").strip()
+                _p = dict(api_request_params(style, token))
+                _p["limit"] = "1"
+                r = _req.get(api_url, headers=api_auth_headers(style, token),
+                             params=_p, timeout=20)
+                if r.status_code in (200, 204):
+                    bot.answer_callback_query(call.id, f"Connected! {style} OK ({r.status_code})", show_alert=True)
+                elif r.status_code in (401, 403):
+                    bot.answer_callback_query(call.id, f"Auth failed ({r.status_code}) - check token", show_alert=True)
+                else:
+                    bot.answer_callback_query(call.id, f"{style} returned {r.status_code}", show_alert=True)
+                return
             sess = _req.Session()
             sess.verify = False
             sess.headers.update({'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})
@@ -9440,11 +9619,11 @@ def handle_admin_callback(call, data, chat_id, msg_id):
                 page_templates = cfg.get("sesskey_pages", ["/{type}/SMSCDRStats"])
                 sesskey_patterns = cfg.get("sesskey_patterns", [])
                 ext_patterns = [
-                    r'data_smscdr\.php\?[^"]*sesskey=([A-Za-z0-9]{8,64})',
-                    r'sesskey=([A-Za-z0-9]{32})',
+                    r'data_smscdr\.php\?[^"]*sesskey=([a-f0-9]{32})',
+                    r'sesskey=([a-f0-9]{32})',
                     r'"sesskey"\s*:\s*"([a-f0-9]{32})"',
-                    r"sesskey=([A-Za-z0-9]{32})",
-                    r'session[_-]?key=([A-Za-z0-9]{32})',
+                    r"sesskey=([a-f0-9]{32})",
+                    r'session[_-]?key=([a-f0-9]{32})',
                 ]
                 all_pats = sesskey_patterns + [p for p in ext_patterns if p not in sesskey_patterns]
                 sesskey = "N/A"
@@ -9629,6 +9808,12 @@ def handle_admin_callback(call, data, chat_id, msg_id):
         bot.edit_message_text(text, chat_id, msg_id, parse_mode="HTML", reply_markup=markup)
         return
 
+    # A copy button on a client that could not attach native copy_text:
+    # explain instead of falling through to "Unknown action."
+    if data == "fake_copy_btn":
+        bot.answer_callback_query(call.id, "Press and hold the button to copy.", show_alert=True)
+        return
+
     # Handle copy OTP buttons from OTP groups
     if data.startswith("copy_"):
         otp_text = _copy_text_store.get(data[5:], data[5:])  # lookup store, legacy fallback
@@ -9642,6 +9827,78 @@ def handle_admin_callback(call, data, chat_id, msg_id):
     bot.answer_callback_query(call.id, "Unknown action.", show_alert=True)
 
 # ---- Admin step handlers ----
+@bot.message_handler(func=lambda msg: get_state(msg) == "waiting_db_file" and is_admin(msg.from_user.id), content_types=['document'])
+def handle_db_restore_file(message):
+    chat_id = message.chat.id
+    doc = message.document
+    # clear_state takes the message object (it pops chat.id and from_user.id).
+    # Passing the bare ids raised AttributeError here, so the handler died
+    # before ever downloading the file — the restore silently never ran.
+    clear_state(message)
+    markup = types.InlineKeyboardMarkup()
+    markup.add(ibtn("Back to Backup", callback_data="admin_backup", style="primary", icon="back"))
+
+    if message.from_user.id != ADMIN_IDS[0]:
+        bot.reply_to(message, f"{pe('cross', '❌')} Only the bot owner can restore the database.", parse_mode="HTML")
+        return
+
+    name = doc.file_name or ""
+    if not name.lower().endswith((".db", ".sqlite", ".sqlite3", ".db3")):
+        bot.reply_to(message, f"{pe('cross', '❌')} Send a <code>.db</code> or <code>.sqlite</code> file.", parse_mode="HTML")
+        return
+
+    if doc.file_size and doc.file_size > 250 * 1024 * 1024:
+        bot.reply_to(message, f"{pe('cross', '❌')} File too large (max 250 MB).", parse_mode="HTML")
+        return
+
+    tmp_path = os.path.join(BACKUP_DIR, f"upload_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{name}")
+    try:
+        # pyTelegramBotAPI's apihelper.download_file(token, file_path) takes a
+        # server file path, not a file_id + destination — resolve the path
+        # first (same pattern as the combo upload handler).
+        file_info = bot.get_file(doc.file_id)
+        content = bot.download_file(file_info.file_path)
+        with open(tmp_path, "wb") as f:
+            f.write(content)
+    except Exception as e:
+        logger.error(f"DB upload download failed: {e}", exc_info=True)
+        bot.reply_to(message, f"{pe('cross', '❌')} Download failed: {html_mod.escape(str(e)[:120])}", parse_mode="HTML")
+        return
+
+    ok, info = validate_db_file(tmp_path)
+    if not ok:
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
+        bot.reply_to(message, f"{pe('warning', '⚠️')} Invalid database file.\n\n{html_mod.escape(info)}", parse_mode="HTML")
+        return
+
+    ok, result = restore_db_from(tmp_path)
+    try:
+        os.remove(tmp_path)
+    except Exception:
+        pass
+    if not ok:
+        bot.reply_to(message, f"{pe('cross', '❌')} Restore failed.\n{html_mod.escape(str(result))}", parse_mode="HTML")
+        return
+
+    # Heal the restored file immediately: create any tables the current
+    # code needs and backfill columns older backups are missing, so /start
+    # works right away instead of dying with "no such column".
+    try:
+        init_db()
+    except Exception as e:
+        logger.error(f"Post-restore schema heal failed: {e}")
+
+    bot.reply_to(message,
+        f"{pe('checkmark', '✅')} <b>Database restored!</b>\n\n"
+        f"{pe('list', '📊')} Loaded: {html_mod.escape(info)}\n"
+        f"{pe('archive', '📦')} Rollback copy: <code>{os.path.basename(str(result))}</code>\n\n"
+        f"{pe('warning', '⚠️')} Restart the bot to load all cached data.",
+        parse_mode="HTML", reply_markup=markup)
+
+
 @bot.message_handler(func=lambda msg: get_state(msg) == "waiting_combo_file" and is_admin(msg.from_user.id), content_types=['document'])
 def handle_combo_file(message):
     if not is_admin(message.from_user.id):
@@ -9845,23 +10102,13 @@ def admin_reject_reason_step(message):
     st = user_states.get(message.chat.id, {})
     if not isinstance(st, dict):
         st = {}
-    if isinstance(st, dict):
-        req_id = st.get("reject_reason") or ""
-    else:
-        req_id = ""
+    # The pending request id was stashed by the admin_reject_wd callback.
+    req_id = st.get("reject_reason")
     if not req_id:
-        # Fall back: reject the oldest pending withdrawal for this admin flow
-        try:
-            pending = get_pending_withdrawals()
-            req_id = pending[0][0] if pending else None
-        except Exception:
-            req_id = None
-    if not req_id:
-        bot.send_message(message.chat.id, "❌ No pending withdrawal to reject.", parse_mode="HTML")
-        clear_state(message)
-        show_admin_panel(message.chat.id)
+        bot.send_message(message.chat.id, "❌ No pending rejection. Use /withdrawals to review requests.", parse_mode="HTML")
         return
-    reason = message.text if message.text.lower() != '/skip' else "Rejected by admin"
+    raw = (message.text or "").strip()
+    reason = "Rejected by admin" if raw.lower() == '/skip' else (raw or "Rejected by admin")
     success, result = reject_withdrawal(req_id, message.chat.id, reason)
     if success:
         bot.send_message(message.chat.id, f"{pe('checkmark', '✅')} Withdrawal {req_id} rejected.", parse_mode="HTML")
@@ -9873,8 +10120,8 @@ def admin_reject_reason_step(message):
             try:
                 amt_str2 = f"${row[1]:.2f}"
                 bot.send_message(row[0], pe('cross', "\u274c") + " <b>Withdrawal Rejected</b>\nYour withdrawal request of " + amt_str2 + " was rejected. Your balance was not deducted.", parse_mode="HTML")
-            except Exception as notif_err:
-                logger.debug(f"Withdrawal reject notification failed: {notif_err}")
+            except:
+                pass
         conn.close()
     else:
         bot.send_message(message.chat.id, f"❌ {result}", parse_mode="HTML")
@@ -10090,35 +10337,6 @@ def set_choice_pass_handler(message):
     set_setting('choice_password', message.text.strip())
     bot.reply_to(message, "✅ Password set.", parse_mode="HTML")
     clear_state(message)
-
-# ---- EVS / MySmsPortal credential step handlers ----
-@bot.message_handler(func=lambda msg: get_state(msg) == "evs_username" and is_admin(msg.from_user.id))
-def evs_username_handler(message):
-    set_setting("evs_username", message.text.strip())
-    set_state(message.chat.id, "evs_password")
-    bot.reply_to(message, "\u2705 EVS username saved. Now send the password:", parse_mode="HTML")
-
-
-@bot.message_handler(func=lambda msg: get_state(msg) == "evs_password" and is_admin(msg.from_user.id))
-def evs_password_handler(message):
-    set_setting("evs_password", message.text.strip())
-    clear_state(message)
-    bot.reply_to(message, "\u2705 EVS credentials saved. They now override the defaults.", parse_mode="HTML")
-
-
-@bot.message_handler(func=lambda msg: get_state(msg) == "mysms_username" and is_admin(msg.from_user.id))
-def mysms_username_handler(message):
-    set_setting("mysms_username", message.text.strip())
-    set_state(message.chat.id, "mysms_password")
-    bot.reply_to(message, "\u2705 MySmsPortal username saved. Now send the password:", parse_mode="HTML")
-
-
-@bot.message_handler(func=lambda msg: get_state(msg) == "mysms_password" and is_admin(msg.from_user.id))
-def mysms_password_handler(message):
-    set_setting("mysms_password", message.text.strip())
-    clear_state(message)
-    bot.reply_to(message, "\u2705 MySmsPortal credentials saved. They now override the defaults.", parse_mode="HTML")
-
 
 # ---- Other admin step handlers ----
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_nums_country" and is_admin(msg.from_user.id))
@@ -10507,106 +10725,142 @@ def broadcast_handler(message):
     )
 
 
-
-
-# ======================== NUMBER API CREDENTIALS HANDLER ========================
-@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict)
-                     and get_state(msg).get("numberapi_step") and is_admin(msg.from_user.id))
-def numberapi_creds_handler(message):
-    """Step-by-step admin setup for the Number API: base URL, then token, then records."""
-    state = get_state(message)
-    step = state.get("numberapi_step")
-    value = (message.text or "").strip()
-    if not value:
-        bot.reply_to(message, "\u274c Value cannot be empty. Send the value or SKIP:", parse_mode="HTML")
-        return
-
-    def _cancel():
-        clear_state(message)
-        m = types.InlineKeyboardMarkup()
-        m.add(ibtn("Number API", callback_data="numberapi_menu", style="success", icon="link"))
-        bot.reply_to(message, "\u274c Setup cancelled.", parse_mode="HTML", reply_markup=m)
-
-    if step == "base_url":
-        if value.upper() != "SKIP":
-            set_setting("numberapi_base_url", value.rstrip("/"))
-        state["numberapi_step"] = "token"
-        set_state(message.chat.id, state)
-        m = types.InlineKeyboardMarkup()
-        m.add(ibtn("Cancel", callback_data="numberapi_menu", style="danger", icon="back"))
-        bot.reply_to(message, "\U0001f511 Send the Number API token (or SKIP to keep the default):",
-                     parse_mode="HTML", reply_markup=m)
-        return
-
-    if step == "token":
-        if value.upper() != "SKIP":
-            set_setting("numberapi_token", value)
-        state["numberapi_step"] = "records"
-        set_state(message.chat.id, state)
-        m = types.InlineKeyboardMarkup()
-        m.add(ibtn("Cancel", callback_data="numberapi_menu", style="danger", icon="back"))
-        bot.reply_to(message, "\U0001f4c4 Send how many records to fetch (e.g. 10), or SKIP for the default:",
-                     parse_mode="HTML", reply_markup=m)
-        return
-
-    if step == "records":
-        if value.upper() != "SKIP":
-            try:
-                set_setting("numberapi_records", str(max(1, int(value))))
-            except ValueError:
-                bot.reply_to(message, "\u274c Records must be a number. Send a number or SKIP:", parse_mode="HTML")
-                return
-        clear_state(message)
-        cfg = _numberapi_cfg()
-        m = types.InlineKeyboardMarkup()
-        m.add(ibtn("Number API", callback_data="numberapi_menu", style="success", icon="link"))
-        m.add(ibtn("Test Connection", callback_data="numberapi_test", style="success", icon="refresh"))
-        tok = str(cfg.get("token", "") or "")
-        tok_disp = (tok[:8] + "..." + tok[-4:]) if len(tok) > 14 else (tok or "Not set")
-        bot.reply_to(message,
-            pe("checkmark", "\u2705") + " <b>Number API settings saved!</b>\n\n"
-            + pe("link", "\U0001f517") + " Base URL: <code>" + html_mod.escape(str(cfg.get("base_url", ""))) + "</code>\n"
-            + pe("key", "\U0001f511") + " Token: <code>" + html_mod.escape(tok_disp) + "</code>\n"
-            + pe("record", "\U0001f4c4") + " Records: <code>" + str(cfg.get("records", 10)) + "</code>\n\n"
-            "The monitor is now polling this endpoint.",
-            parse_mode="HTML", reply_markup=m)
-        return
-
-    _cancel()
-
-
-# ======================== NUMBER PANEL API TOKEN HANDLER ========================
-@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("np_step") == "token" and is_admin(msg.from_user.id))
-def np_token_handler(message):
-    """Admin pastes the Number Panel API token (stored, never echoed back in full)."""
-    token = (message.text or "").strip()
-    if not token:
-        bot.reply_to(message, "\u274c Token cannot be empty. Send the API token:", parse_mode="HTML")
-        return
-    set_setting("np_api_token", token)
-    clear_state(message)
-    markup = types.InlineKeyboardMarkup()
-    markup.add(ibtn("Number Panel", callback_data="np_menu", style="success", icon="link"))
-    markup.add(ibtn("Back", callback_data="admin_panel", style="primary", icon="back"))
-    bot.reply_to(message,
-        pe("checkmark", "\u2705") + " <b>Number Panel API token saved!</b>\n\n"
-        + pe("key", "\U0001f511") + " Token: <code>" + html_mod.escape(token[:8] + "...") + "</code>\n"
-        + pe("link", "\U0001f517") + " Endpoint: <code>" + html_mod.escape(_np_cfg().get("api_url", "")) + "</code>\n\n"
-        "The poller will use it on the next cycle. Use TEST CONNECTION to verify.",
-        parse_mode="HTML", reply_markup=markup)
-
-
 # ======================== SMS PANEL ADD HANDLERS ========================
+# Admin "Add Panel" wizard — all 4 formats from all_formats.py:
+#   captcha | nocaptcha (web login) → api (auto-detected style) → socket (wss)
+# Flow: name → format → format-specific fields → config built → panel saved.
+
+def _finish_add_panel(message, password=""):
+    """Build the chosen format's config, save the panel, start its forwarder."""
+    state = get_state(message) or {}
+    name = state.get("panel_name", "Unnamed")
+    url = state.get("panel_url", "")
+    fmt = (state.get("format") or "captcha").lower()
+    login_type = state.get("login_type") or "client"
+    username = state.get("panel_username", "")
+    try:
+        # all_formats.py builds the per-format config
+        if fmt == "api":
+            _, format_cfg = build_api_panel_config(name, url, username)
+            login_type = "api"
+            url = format_cfg.get("api_url") or url
+        elif fmt == "socket":
+            _, format_cfg = build_socket_panel_config(name, url)
+            login_type = "socket"
+            username = ""
+            password = ""
+        else:
+            _, format_cfg = build_login_panel_config(
+                name, url, username, password, no_captcha=(fmt == "nocaptcha"))
+        save_panel_format_config(name, format_cfg)
+        panel_id = save_sms_panel(name, url, login_type, username, password)
+        # Auto-start the forwarder for the new panel
+        try:
+            start_panel_forwarder(panel_id)
+        except Exception as start_err:
+            logger.error(f"Failed to auto-start panel {name}: {start_err}")
+        clear_state(message)
+        style_line = ""
+        if fmt == "api":
+            style_line = pe("info_bw", "ℹ") + " Style: <b>" + str(format_cfg.get("api_style", "")) + "</b>\n"
+        markup = types.InlineKeyboardMarkup()
+        markup.add(ibtn("View Panels", callback_data="admin_sms_panels", style="success", icon="list"))
+        markup.add(ibtn("Back", callback_data="admin_panel", style="primary", icon="back"))
+        bot.reply_to(message,
+            pe("checkmark", "✅") + " <b>PANEL ADDED!</b>\n\n"
+            + pe("info_bw", "ℹ") + " Name: " + name + "\n"
+            + pe("link", "🔗") + " URL: <code>" + url + "</code>\n"
+            + pe("profile", "👤") + " Type: " + login_type.upper() + "\n"
+            + pe("key", "🔑") + " Format: " + fmt.upper() + "\n"
+            + style_line
+            + (pe("key", "🔑") + " User: <code>" + username + "</code>\n" if username else "")
+            + "\nPanel is now active and monitoring for new OTPs.",
+            parse_mode="HTML", reply_markup=markup)
+    except Exception as e:
+        clear_state(message)
+        bot.reply_to(message, "❌ Error saving panel: " + str(e), parse_mode="HTML")
+
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_sms_panel_name" and is_admin(msg.from_user.id))
 def sms_panel_name_handler(message):
-    name = message.text.strip()
+    name = (message.text or "").strip()
     if not name:
         bot.reply_to(message, "❌ Name cannot be empty.", parse_mode="HTML")
         return
-    set_state(message.chat.id, {"add_sms_panel_step": "url", "panel_name": name})
+    set_state(message.chat.id, {"add_sms_panel_step": "format", "panel_name": name})
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(ibtn("🧩 Auto Captcha", callback_data="panel_format|captcha", style="primary", icon="plus"))
+    markup.add(ibtn("🔓 No Captcha", callback_data="panel_format|nocaptcha", style="success", icon="key"))
+    markup.add(ibtn("🔑 API Panel", callback_data="panel_format|api", style="success", icon="key"))
+    markup.add(ibtn("🔌 Live Socket", callback_data="panel_format|socket", style="primary", icon="link"))
+    markup.add(ibtn("Cancel", callback_data="admin_sms_panels", style="danger", icon="back"))
+    bot.reply_to(message,
+        pe("plus", "➕") + " <b>ADD PANEL</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n"
+        "Name: <b>" + html_mod.escape(name) + "</b>\n\n"
+        "Step 2: Choose the panel format:",
+        parse_mode="HTML", reply_markup=markup)
+
+@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "login_url" and is_admin(msg.from_user.id))
+def sms_panel_login_url_handler(message):
+    """captcha / nocaptcha formats: the full login link."""
+    state = get_state(message)
+    login_url = (message.text or "").strip()
+    if not login_url:
+        bot.reply_to(message, "❌ Login URL cannot be empty.", parse_mode="HTML")
+        return
+    if "://" not in login_url:
+        login_url = "http://" + login_url
+    state["panel_url"] = login_url
+    # Resolve the POST target with the same helper the reference wizard uses
+    state["signin_url"] = resolve_signin_url(login_url)
+    state["add_sms_panel_step"] = "role"
+    set_state(message.chat.id, state)
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(ibtn("Agent", callback_data="sms_panel_type|agent", style="primary", icon="admin"))
+    markup.add(ibtn("Client", callback_data="sms_panel_type|client", style="primary", icon="profile"))
+    markup.add(ibtn("Cancel", callback_data="admin_sms_panels", style="danger", icon="back"))
+    bot.reply_to(message, pe("info_bw", "ℹ") + " Is this an <b>Agent</b> or <b>Client</b> panel?", parse_mode="HTML", reply_markup=markup)
+
+@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "api_url" and is_admin(msg.from_user.id))
+def sms_panel_api_url_handler(message):
+    """api format: the endpoint URL; the style is auto-detected from it."""
+    state = get_state(message)
+    api_url = (message.text or "").strip()
+    if not api_url:
+        bot.reply_to(message, "❌ API URL cannot be empty.", parse_mode="HTML")
+        return
+    if "://" not in api_url:
+        api_url = "http://" + api_url
+    style = detect_api_style(api_url)
+    state["panel_url"] = api_url
+    state["api_style"] = style
+    state["login_type"] = "api"
+    state["add_sms_panel_step"] = "token"
+    set_state(message.chat.id, state)
     markup = types.InlineKeyboardMarkup()
     markup.add(ibtn("Cancel", callback_data="admin_sms_panels", style="danger", icon="back"))
-    bot.reply_to(message, pe("link", "🔗") + " Send the panel URL (e.g., http://51.77.52.79/ints):", parse_mode="HTML", reply_markup=markup)
+    bot.reply_to(message,
+        pe("info_bw", "ℹ") + " Detected API style: <b>" + style + "</b>\n\n"
+        + pe("key", "🔑") + " Send the API token:",
+        parse_mode="HTML", reply_markup=markup)
+
+@bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "ws_url" and is_admin(msg.from_user.id))
+def sms_panel_ws_url_handler(message):
+    """socket format: the live wss:// endpoint (no credentials needed)."""
+    state = get_state(message)
+    ws_url = (message.text or "").strip()
+    if not ws_url:
+        bot.reply_to(message, "❌ WebSocket URL cannot be empty.", parse_mode="HTML")
+        return
+    if not ws_url.startswith(("ws://", "wss://")):
+        if "://" in ws_url:
+            bot.reply_to(message, "❌ Send a <b>ws://</b> or <b>wss://</b> URL.", parse_mode="HTML")
+            return
+        ws_url = "wss://" + ws_url
+    state["panel_url"] = ws_url
+    state["login_type"] = "socket"
+    set_state(message.chat.id, state)
+    _finish_add_panel(message, password="")
 
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "url" and is_admin(msg.from_user.id))
 def sms_panel_url_handler(message):
@@ -10624,22 +10878,17 @@ def sms_panel_url_handler(message):
 
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "token" and is_admin(msg.from_user.id))
 def sms_panel_token_handler(message):
-    """API panels (Dream SMS): the token IS the username; no password needed."""
+    """API panels: the token IS the username; no password needed."""
     state = get_state(message)
     token = (message.text or "").strip()
     if not token:
         bot.reply_to(message, "❌ Token cannot be empty. Send the API token:", parse_mode="HTML")
         return
+    state.setdefault("format", "api")
     state["panel_username"] = token
     state["panel_password"] = ""  # not used by API panels
-    state["add_sms_panel_step"] = "password"
     set_state(message.chat.id, state)
-    # Jump straight to save: reuse the password handler with an empty password
-    try:
-        sms_panel_password_handler(message)
-    except Exception as e:
-        logger.error(f"API panel save error: {e}")
-        bot.reply_to(message, "❌ Error saving panel: " + str(e), parse_mode="HTML")
+    _finish_add_panel(message, password="")
 
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "username" and is_admin(msg.from_user.id))
 def sms_panel_username_handler(message):
@@ -10649,7 +10898,8 @@ def sms_panel_username_handler(message):
     set_state(message.chat.id, state)
     if state.get("login_type") == "api":
         # API panels: no password needed — go straight to save
-        sms_panel_password_handler(message)
+        state.setdefault("format", "api")
+        _finish_add_panel(message, password="")
         return
     markup = types.InlineKeyboardMarkup()
     markup.add(ibtn("Cancel", callback_data="admin_sms_panels", style="danger", icon="back"))
@@ -10657,34 +10907,7 @@ def sms_panel_username_handler(message):
 
 @bot.message_handler(func=lambda msg: isinstance(get_state(msg), dict) and get_state(msg).get("add_sms_panel_step") == "password" and is_admin(msg.from_user.id))
 def sms_panel_password_handler(message):
-    state = get_state(message)
-    password = message.text.strip()
-    name = state.get("panel_name", "Unnamed")
-    url = state.get("panel_url", "")
-    login_type = state.get("login_type", "client")
-    username = state.get("panel_username", "")
-    try:
-        panel_id = save_sms_panel(name, url, login_type, username, password)
-        # Auto-start the forwarder for the new panel
-        try:
-            start_panel_forwarder(panel_id)
-        except Exception as start_err:
-            logger.error(f"Failed to auto-start panel {name}: {start_err}")
-        clear_state(message)
-        markup = types.InlineKeyboardMarkup()
-        markup.add(ibtn("View Panels", callback_data="admin_sms_panels", style="success", icon="list"))
-        markup.add(ibtn("Back", callback_data="admin_panel", style="primary", icon="back"))
-        bot.reply_to(message,
-            pe("checkmark", "✅") + " <b>SMS Panel Added!</b>\n\n"
-            + pe("info_bw", "ℹ") + " Name: " + name + "\n"
-            + pe("link", "🔗") + " URL: <code>" + url + "</code>\n"
-            + pe("profile", "👤") + " Type: " + login_type.upper() + "\n"
-            + pe("key", "🔑") + " User: <code>" + username + "</code>\n\n"
-            "Panel is now active and will auto-connect to SMSCDRStats.",
-            parse_mode="HTML", reply_markup=markup)
-    except Exception as e:
-        clear_state(message)
-        bot.reply_to(message, "❌ Error saving panel: " + str(e), parse_mode="HTML")
+    _finish_add_panel(message, password=(message.text or "").strip())
 
 # ======================== ADD ADMIN HANDLER ========================
 @bot.message_handler(func=lambda msg: get_state(msg) == "add_new_admin" and is_admin(msg.from_user.id))
@@ -10859,28 +11082,7 @@ def periodic_cleanup():
         except Exception as e:
             logger.error(f"Periodic cleanup error: {e}")
 
-# ====================== SUPPRESS TELEGRAM 409 SPAM ======================
-# TeleBot logs 409 Conflict errors at ERROR level inside infinity_polling's
-# threaded loop.  Adding a log filter keeps the logs clean while the bot
-# still handles the conflict internally (it retries automatically).
-import logging as _logging409
-
-class _SuppressTelegram409(_logging409.Filter):
-    """Suppress repeated 409 Conflict errors from TeleBot polling."""
-    def filter(self, record):
-        msg = getattr(record, 'getMessage', lambda: '')()
-        if '409' in msg and 'Conflict' in msg:
-            return False  # drop this log record
-        return True
-
-# Attach the filter to the TeleBot logger as early as possible
-_logging409.getLogger('telebot').addFilter(_SuppressTelegram409())
-
-
 def main():
-    # First boot (or wiped volume): load the .db backup bundled in the repo.
-    seed_database_from_backup()
-
     # Log DB status on startup
     try:
         otp_count = get_total_otp_count()
@@ -10891,14 +11093,30 @@ def main():
 
     threading.Thread(target=monitor_loop, daemon=True).start()
     threading.Thread(target=start_choice_sms, daemon=True).start()
-    # MySmsPortal + EVS OTP forwarder monitors (ported from LOVE-PREMIUM)
-    threading.Thread(target=_mysmsportal_monitor, daemon=True).start()
-    threading.Thread(target=evs_monitor_tick_loop, daemon=True).start()
-    threading.Thread(target=np_monitor_tick_loop, daemon=True).start()
-    # Number Panel API (CRAPI viewstats) monitor
-    threading.Thread(target=numberapi_monitor_tick_loop, daemon=True).start()
     threading.Thread(target=periodic_cleanup, daemon=True).start()
     threading.Thread(target=temp_email_watcher_loop, daemon=True).start()
+    # Temp Numbers API forwarder (token API -> OTP groups). Import-safe: no
+    # network at import, validation happens inside run().
+    # Skipped when the admin added a panel for the same endpoint: the panel
+    # forwarder already polls it, and both posting would double every OTP.
+    try:
+        from temp_numbers_api_forwarder import API_URL as _TEMP_API_URL, run as temp_api_forwarder_run
+        if _endpoint_covered_by_panel(_TEMP_API_URL):
+            logger.info("Temp Numbers API forwarder not started: an admin-added "
+                        "panel already covers %s", _TEMP_API_URL)
+        else:
+            threading.Thread(target=temp_api_forwarder_run, daemon=True,
+                             name="temp-api-forwarder").start()
+    except Exception as e:
+        logger.error(f"Temp Numbers API forwarder failed to start: {e}")
+    # Konekta API forwarder (token API -> OTP groups). Import-safe: no
+    # network at import, validation happens inside run().
+    try:
+        from konekta_api_forwarder import run as konekta_forwarder_run
+        threading.Thread(target=konekta_forwarder_run, daemon=True,
+                         name="konekta-forwarder").start()
+    except Exception as e:
+        logger.error(f"Konekta forwarder failed to start: {e}")
     # Start forwarders for all admin-added SMS panels
     try:
         start_all_panel_forwarders()
@@ -10906,14 +11124,7 @@ def main():
         logger.error(f"Failed to start panel forwarders: {e}")
     logger.info("Forwarders started (IVASMS + Choice SMS + Panels + cleanup)")
     logger.info("Bot polling started.")
-    try:
-        bot.infinity_polling()
-    except Exception as e:
-        if '409' in str(e) or 'conflict' in str(e).lower():
-            logger.warning("Telegram polling conflict (409) - another instance may be running. Retrying in 30s...")
-            time.sleep(30)
-        else:
-            logger.error(f"Bot polling error: {e}")
+    bot.infinity_polling()
 
 if __name__ == "__main__":
     try:
