@@ -67,7 +67,7 @@ from all_formats import (
 # =========================== CONFIGURATION ===========================
 # Bot token stored base64-encoded to avoid a plain-text token in source.
 # Decodes to the bot token; env var BOT_TOKEN overrides it.
-_BOT_TOKEN_ENC = "OTG2MDE5MDUxOToQQUVLWDl0Z2VudEVUb1l2VW1IaU1DLXJsUzBLQkFCNHJUQ=="
+_BOT_TOKEN_ENC = "OTE2MDE5MDUxOTpBQUVLWDl0Z2VudEVUb1l2VWtIaU1DLXJzUzBLQkFCNHJUUQ=="
 BOT_TOKEN = os.getenv("BOT_TOKEN") or base64.b64decode(_BOT_TOKEN_ENC).decode("utf-8")
 
 # Temp email services - free, no API key required.
